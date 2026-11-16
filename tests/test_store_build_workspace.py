@@ -2,8 +2,8 @@
 
 import os
 import subprocess
-from tempfile import TemporaryDirectory
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -88,6 +88,17 @@ def test_existing_same_version_msix_is_not_replaced():
         assert "This Store version already has a local MSIX" in result.stderr
         assert issued.read_bytes() == b"fictional already-issued package"
         assert not stage.exists()
+
+
+def test_archive_audit_checks_staged_and_delivered_paths():
+    source = (ROOT / "scripts/build-msix.ps1").read_text(encoding="utf-8")
+    before_move, after_move = source.split("Move-Item -LiteralPath $shortMsixPath")
+    assert (
+        "verify-archive --msix-path $shortMsixPath --seal $sealPath --output "
+        '(Join-Path $evidenceRoot "sealed-msix-staged-archive-audit.json")'
+    ) in before_move
+    assert "verify-archive --msix-path $msixPath --seal $sealPath --output $archiveAudit" in after_move
+    assert after_move.index("verify-archive") < after_move.index("MSIX build: PASS")
 
 
 def test_all_entry_scripts_parse_and_use_shared_containment():

@@ -321,11 +321,14 @@ if (-not $Unsigned) {
   & $signTool sign /fd SHA256 /f $CertificatePfxPath /p $CertificatePassword $shortMsixPath | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "signtool failed while signing the MSIX package" }
 }
-& $storePython -B $hygiene verify-archive --msix-path $shortMsixPath --seal $sealPath --output $archiveAudit
+& $storePython -B $hygiene verify-archive --msix-path $shortMsixPath --seal $sealPath --output (Join-Path $evidenceRoot "sealed-msix-staged-archive-audit.json")
 if ($LASTEXITCODE -ne 0) { throw "Final MSIX archive did not match the sealed payload." }
 & $storePython -B (Join-Path $RepoRoot "scripts\analyze-msix-package-size.py") --package $shortMsixPath --tier $FeatureTier --tier-config (Join-Path $RepoRoot "configs\store_feature_tiers.json") --output $sizeBudgetReport
 if ($LASTEXITCODE -ne 0) { throw "MSIX package-size tier budget validation failed." }
 Move-Item -LiteralPath $shortMsixPath -Destination $msixPath -ErrorAction Stop
+# Preflight binds its evidence to the delivered path, not the former staging path.
+& $storePython -B $hygiene verify-archive --msix-path $msixPath --seal $sealPath --output $archiveAudit
+if ($LASTEXITCODE -ne 0) { throw "Delivered MSIX archive did not match the sealed payload." }
 
 $privateAudit = Get-Content -LiteralPath (Join-Path $evidenceRoot "private-data-audit.json") -Raw | ConvertFrom-Json
 $inventory = Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json
