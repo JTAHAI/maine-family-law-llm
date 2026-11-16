@@ -148,6 +148,9 @@ $assetsRoot = Join-Path $packagingRoot "generated-assets"
 $msixFileName = "MaineFamilyLawLLM_${PackageVersion}_x64.msix"
 $msixPath = Join-Path $msixRoot $msixFileName
 $shortMsixPath = Join-Path $shortOutRoot $msixFileName
+if (Test-Path -LiteralPath $msixPath) {
+  throw "This Store version already has a local MSIX. Reuse those exact bytes or increment the package version; the existing package was not replaced."
+}
 $manifestTemplate = Join-Path $RepoRoot "store\msix\AppxManifest.xml.in"
 $manifestPath = Join-Path $packageRoot "AppxManifest.xml"
 $makeAppx = Resolve-SdkTool "makeappx.exe"
@@ -183,11 +186,11 @@ if ($ReuseFrozenRuntimeSha256 -or $ReuseFrozenRuntimeSeal) {
   if ($LASTEXITCODE -ne 0) { throw "The frozen runtime no longer matches its input seal." }
 }
 
-foreach ($path in @($packagingRoot, $msixRoot, $evidenceRoot)) {
+foreach ($path in @($packagingRoot, $evidenceRoot)) {
   $path = Resolve-RepoBuildDirectory $path $RepoRoot
   if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
 }
-New-Item -ItemType Directory -Force -Path $evidenceRoot, $shortOutRoot | Out-Null
+New-Item -ItemType Directory -Force -Path $evidenceRoot, $shortOutRoot, $msixRoot | Out-Null
 
 # All qualification occurs while runtime is mutable. The snapshots prove the exact
 # command that first introduced any bytecode residue.
@@ -318,11 +321,11 @@ if (-not $Unsigned) {
   & $signTool sign /fd SHA256 /f $CertificatePfxPath /p $CertificatePassword $shortMsixPath | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "signtool failed while signing the MSIX package" }
 }
-Move-Item -LiteralPath $shortMsixPath -Destination $msixPath -Force
-& $storePython -B $hygiene verify-archive --msix-path $msixPath --seal $sealPath --output $archiveAudit
+& $storePython -B $hygiene verify-archive --msix-path $shortMsixPath --seal $sealPath --output $archiveAudit
 if ($LASTEXITCODE -ne 0) { throw "Final MSIX archive did not match the sealed payload." }
-& $storePython -B (Join-Path $RepoRoot "scripts\analyze-msix-package-size.py") --package $msixPath --tier $FeatureTier --tier-config (Join-Path $RepoRoot "configs\store_feature_tiers.json") --output $sizeBudgetReport
+& $storePython -B (Join-Path $RepoRoot "scripts\analyze-msix-package-size.py") --package $shortMsixPath --tier $FeatureTier --tier-config (Join-Path $RepoRoot "configs\store_feature_tiers.json") --output $sizeBudgetReport
 if ($LASTEXITCODE -ne 0) { throw "MSIX package-size tier budget validation failed." }
+Move-Item -LiteralPath $shortMsixPath -Destination $msixPath -ErrorAction Stop
 
 $privateAudit = Get-Content -LiteralPath (Join-Path $evidenceRoot "private-data-audit.json") -Raw | ConvertFrom-Json
 $inventory = Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json

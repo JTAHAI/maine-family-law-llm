@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-VERSION = "9.0.2"
-BUILD_NUMBER = 58
+VERSION = "9.0.3"
+BUILD_NUMBER = 59
 # Microsoft Store accepts a four-part MSIX version, but the revision component
 # must remain zero. Keep the product version in the first three components.
 PACKAGE_VERSION = f"{VERSION}.0"

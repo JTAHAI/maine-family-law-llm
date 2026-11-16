@@ -1,3 +1,9 @@
+Maine Family Law LLM v9.0.3
+
+Product 9.0.3; Store package 9.0.3.0; build 59.
+Use a new package version after a Partner Center full-name collision on 9.0.2.0.
+The app identity, publisher, x64 target, en-us manifest language, and Essential scope are unchanged.
+
 Maine Family Law LLM v9.0.2
 
 Product 9.0.2; Store package 9.0.2.0; build 58.

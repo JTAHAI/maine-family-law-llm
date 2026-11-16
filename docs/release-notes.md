@@ -1,3 +1,8 @@
+## v9.0.3 — Microsoft Store packaging update
+
+- Advances the app and package version while retaining the Windows package identity and publisher.
+- Keeps the safer review and export workflow from v9.0.2. No new model weights or data migration.
+
 ## v9.0.2 — Safer review and export
 
 - Bind reviewer sign-off to the exact draft and a configured matter-scoped credential.

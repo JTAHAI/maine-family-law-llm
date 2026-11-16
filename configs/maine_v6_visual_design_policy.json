@@ -1,7 +1,7 @@
 {
   "schema_version": "maine_v6_visual_design_policy_v1",
-  "product_version": "9.0.2",
-  "ui_build": 58,
+  "product_version": "9.0.3",
+  "ui_build": 59,
   "scope": "visual_refresh_without_workflow_rearchitecture",
   "principles": [
     "source_and_review_status_remain_visually_prominent",
