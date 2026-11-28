@@ -11,7 +11,8 @@
     "store/listing/features.txt",
     "store/listing/search-terms.txt",
     "store/listing/short-description.txt",
-    "store/pyinstaller/requirements-store-build.txt"
+    "store/pyinstaller/requirements-store-build.txt",
+    "store/pyinstaller/requirements-store-essential.txt"
   ],
   "blocked_paths": [
     ".git",

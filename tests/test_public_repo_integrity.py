@@ -78,6 +78,7 @@ def test_only_pass_changes_txt_is_packaged() -> None:
         "store/listing/search-terms.txt",
         "store/listing/short-description.txt",
         "store/pyinstaller/requirements-store-build.txt",
+        "store/pyinstaller/requirements-store-essential.txt",
     ]
 
 
