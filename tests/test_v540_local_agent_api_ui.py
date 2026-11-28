@@ -233,6 +233,16 @@ def test_local_agent_run_uses_exact_preview_hash(bound_host):
 
 
 def test_local_agent_withholds_a_result_when_the_bound_local_artifact_changes(bound_host, monkeypatch):
+    monkeypatch.setattr(
+        api,
+        "_local_agent_hardware_readiness",
+        lambda _runtime: {
+            "status": "ready_for_local_runtime_request",
+            "blockers": [],
+            "review_required": True,
+        },
+    )
+
     class IdentityBoundClient(FakeClient):
         provider_id = "curated_ollama_reasoning"
         model_name = "qwen3:4b"

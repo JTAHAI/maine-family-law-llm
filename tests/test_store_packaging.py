@@ -209,6 +209,35 @@ def test_store_identity_example_matches_reserved_partner_center_values() -> None
     assert identity["package_display_name"] == "Maine Family Law LLM"
 
 
+def test_store_launcher_embeds_the_dpi_aware_windows_manifest() -> None:
+    directory = REPO_ROOT / "store" / "pyinstaller"
+    spec = (directory / "maine_family_law_llm.spec").read_text(encoding="utf-8")
+    assert 'manifest=str(ROOT / "store" / "pyinstaller" / "windows-app.manifest")' in spec
+    manifest = ElementTree.parse(directory / "windows-app.manifest")
+    assert manifest.findtext(".//{*}dpiAwareness") == "PerMonitorV2"
+    assert manifest.findtext(".//{*}longPathAware") == "true"
+    assert manifest.find(".//{*}requestedExecutionLevel").attrib["level"] == "asInvoker"
+
+
+def test_store_essential_dependencies_keep_required_runtime_without_full_tier() -> None:
+    from packaging.requirements import Requirement
+
+    directory = REPO_ROOT / "store" / "pyinstaller"
+    tiers = {}
+    for tier in ("essential", "build"):
+        requirements = (directory / f"requirements-store-{tier}.txt").read_text(encoding="utf-8")
+        tiers[tier] = {
+            req.name.lower(): str(req.specifier) for line in map(str.strip, requirements.splitlines())
+            if line and not line.startswith("#")
+            for req in [Requirement(line)]
+        }
+    for package in ("python-multipart", "psutil", "pypdfium2", "docx-editor", "pyinstaller", "fpdf2", "tzdata"):
+        assert tiers["essential"][package] == tiers["build"][package]
+    for package in ("torch", "python-dateutil", "peft", "docling", "ocrmypdf"):
+        assert package not in tiers["essential"]
+    assert {"peft", "docling", "ocrmypdf"} <= tiers["build"].keys()
+
+
 def test_asset_generator_builds_required_pngs(tmp_path) -> None:
     from scripts.generate_msix_assets import build_assets
 
@@ -426,10 +455,14 @@ def test_store_runtime_includes_multipart_support_for_record_upload_routes() -> 
 
 def test_build_store_runtime_script_stops_existing_packaged_runtime_processes() -> None:
     script = (REPO_ROOT / "scripts" / "build-store-runtime.ps1").read_text(encoding="utf-8")
+    workspace = (REPO_ROOT / "scripts" / "store-build-workspace.ps1").read_text(encoding="utf-8")
     assert "Stop-StoreRuntimeProcesses" in script
     assert 'StartsWith($normalizedRoot' in script
     assert "Stop-Process -Id $process.Id -Force" in script
-    assert "MaineFamilyLawLLM\\build-venvs\\store" in script
+    assert "Get-StoreBuildEnvironment $RepoRoot $FeatureTier" in script
+    assert "MaineFamilyLawLLM\\build-venvs\\store" in workspace
+    assert "$FeatureTier -eq 'full'" in workspace
+    assert "'store-essential'" in workspace
     assert 'Join-Path $RepoRoot ".venv-store-build"' not in script
     assert "Initialize-RepoBuildEnvironment" in script
     assert "-B -m PyInstaller" in script

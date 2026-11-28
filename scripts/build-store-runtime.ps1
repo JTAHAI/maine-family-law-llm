@@ -161,21 +161,16 @@ $null = Initialize-RepoBuildEnvironment $RepoRoot
 $basePython = Resolve-Python $PythonExe
 # New dependencies stay under ignored dist, never in the shipped source/payload.
 # Offline builds may consume an existing external environment read-only.
-$venvRoot = Resolve-RepoBuildDirectory (Join-Path $RepoRoot "dist\build-env\store") $RepoRoot
+$venvRoot = Get-StoreBuildEnvironment $RepoRoot $FeatureTier ([bool]$Offline)
 Assert-SeparateBuildDirectories $OutputRoot $venvRoot
-$legacyVenvRoot = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "MaineFamilyLawLLM\build-venvs\store"
-if ($Offline -and -not (Test-Path -LiteralPath (Join-Path $venvRoot "Scripts\python.exe"))) {
-  $venvRoot = $legacyVenvRoot
-}
 $venvPython = Join-Path $venvRoot "Scripts\python.exe"
-$requirementsPath = Join-Path $RepoRoot "store\pyinstaller\requirements-store-build.txt"
+$requirementsFile = if ($FeatureTier -eq 'essential') { 'requirements-store-essential.txt' } else { 'requirements-store-build.txt' }
+$requirementsPath = Join-Path $RepoRoot "store\pyinstaller\$requirementsFile"
 $specPath = Join-Path $RepoRoot "store\pyinstaller\maine_family_law_llm.spec"
 $pyiDistRoot = Join-Path $OutputRoot "pyinstaller"
 $pyiWorkRoot = Join-Path $OutputRoot "build"
 $runtimeRoot = Join-Path $OutputRoot "runtime"
 $specialistValidationPath = Join-Path $buildTemp "bundled-specialist-validation.json"
-
-Stop-StoreRuntimeProcesses $runtimeRoot
 
 if (-not (Test-Path -LiteralPath $venvPython)) {
   if ($Offline) { throw "Offline build requires an existing provisioned Store build environment." }
@@ -188,7 +183,9 @@ if (-not (Test-Path -LiteralPath $venvPython)) {
 
 if (-not $SkipDependencyInstall -and -not $Offline) {
   & $venvPython -m pip install --upgrade pip
+  if ($LASTEXITCODE -ne 0) { throw "Store pip provisioning failed." }
   & $venvPython -m pip install -r $requirementsPath
+  if ($LASTEXITCODE -ne 0) { throw "Store dependency provisioning failed." }
   if ($FeatureTier -eq "full") {
     Ensure-SpacyModel $venvPython
   }
@@ -205,6 +202,8 @@ if ($Offline) {
 
 & $venvPython -B (Join-Path $RepoRoot "scripts\check-dependency-security.py") --include-build --strict-optional
 if ($LASTEXITCODE -ne 0) { throw "Store dependency security floors failed; no runtime was built." }
+
+Stop-StoreRuntimeProcesses $runtimeRoot
 
 if ($SpecialistPackRoot) {
   if ($FeatureTier -ne "full") {
@@ -322,7 +321,7 @@ if (-not (Test-Path -LiteralPath $runtimeExe)) {
 # later MSIX step can seal an unusable payload.
 if (-not $SkipRuntimeSmoke) {
   $smokeScript = Join-Path $PSScriptRoot "test-store-runtime.ps1"
-  & powershell -NoProfile -ExecutionPolicy Bypass -File $smokeScript -RepoRoot $RepoRoot -RuntimeRoot $runtimeRoot -EvidenceRoot $evidenceRoot
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $smokeScript -RepoRoot $RepoRoot -RuntimeRoot $runtimeRoot -EvidenceRoot $evidenceRoot -BuildPython $venvPython
   if ($LASTEXITCODE -ne 0) {
     throw "Frozen Store runtime smoke failed. Do not package this build; inspect $evidenceRoot."
   }

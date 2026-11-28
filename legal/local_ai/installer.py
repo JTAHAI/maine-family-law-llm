@@ -85,27 +85,9 @@ def local_json(path, body=None, timeout=4):
 
 
 def signature_valid(path):
-    if os.name != "nt":
-        return False
-    command = ("$s=Get-AuthenticodeSignature -LiteralPath $env:MFL_SIGNATURE_FILE; "
-               "@{valid=($s.Status -eq 'Valid');subject=$s.SignerCertificate.Subject} | ConvertTo-Json -Compress")
-    env = {**os.environ, "MFL_SIGNATURE_FILE": str(path)}
-    ps = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    # A PowerShell 7 parent can otherwise make Windows PowerShell autoload the
-    # incompatible Core Security module. Use only the OS-bundled module path.
-    for key in list(env):
-        if key.casefold() == "psmodulepath":
-            del env[key]
-    env["PSModulePath"] = str(ps.parent / "Modules")
-    try:
-        result = subprocess.run([str(ps), "-NoProfile", "-NonInteractive", "-Command", command],
-                                env=env, capture_output=True, timeout=30, check=True,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        signature = json.loads(result.stdout)
-        return signature.get("valid") is True and bool(re.search(
-            r"(?:^|,\s*)O=Ollama Inc\.(?:,|$)", str(signature.get("subject", ""))))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
+    from legal.security.authenticode import verified_publisher
+
+    return verified_publisher(path) == "Ollama Inc."
 
 
 def engine_path():

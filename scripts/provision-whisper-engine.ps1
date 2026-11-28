@@ -75,7 +75,11 @@ if (Test-Path -LiteralPath $licenseSource) {
   Copy-Item -LiteralPath $licenseSource -Destination (Join-Path $Destination "LICENSE-whisper.cpp.txt") -Force
 }
 
+. (Join-Path $PSScriptRoot "stage-whisper-vc-runtime.ps1")
+$redistributables = Install-WhisperVisualCppRuntime $Destination
+
 $manifest = [ordered]@{
+  visual_cpp_runtime = $redistributables
   schema_version = "whisper_cpp_bundle_v1"
   version = $version
   architecture = "x64"

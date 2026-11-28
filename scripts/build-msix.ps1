@@ -136,9 +136,7 @@ $PackageVersion = Convert-ToPackageVersion $PackageVersion
 $runtimeRoot = Join-Path $OutputRoot "runtime"
 $msixRoot = Join-Path $OutputRoot "msix"
 $evidenceRoot = Join-Path $OutputRoot "evidence"
-$storeBuildPython = Join-Path $RepoRoot "dist\build-env\store\Scripts\python.exe"
-$legacyBuildPython = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "MaineFamilyLawLLM\build-venvs\store\Scripts\python.exe"
-if ($Offline -and -not (Test-Path -LiteralPath $storeBuildPython)) { $storeBuildPython = $legacyBuildPython }
+$storeBuildPython = Join-Path (Get-StoreBuildEnvironment $RepoRoot $FeatureTier ([bool]$Offline)) "Scripts\python.exe"
 $storePython = if (Test-Path -LiteralPath $storeBuildPython) { $storeBuildPython } else { "python" }
 $hygiene = Join-Path $RepoRoot "scripts\store_payload_hygiene.py"
 $stageRoot = Join-Path $packagingRoot "stage"
@@ -221,7 +219,7 @@ if (-not $ReuseFrozenRuntimeSha256) {
 if (-not (Test-Path -LiteralPath $storeBuildPython)) { throw "Provisioned Store interpreter missing." }
 $storePython = $storeBuildPython
 & $storePython -B $hygiene snapshot --root $runtimeRoot --output $tracePath --checkpoint after_pyinstaller --command "PyInstaller frozen runtime build" --parent-command "build-store-runtime.ps1"
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "scripts\test-store-runtime.ps1") -RepoRoot $RepoRoot -RuntimeRoot $runtimeRoot -EvidenceRoot $evidenceRoot
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "scripts\test-store-runtime.ps1") -RepoRoot $RepoRoot -RuntimeRoot $runtimeRoot -EvidenceRoot $evidenceRoot -BuildPython $storePython
 if ($LASTEXITCODE -ne 0) { throw "Frozen runtime qualification failed; no MSIX may be sealed." }
 $frozenSmoke = Get-Content -LiteralPath (Join-Path $evidenceRoot "store-build-smoke.json") -Raw | ConvertFrom-Json
 if ((Convert-ToPackageVersion $frozenSmoke.application_version) -ne $PackageVersion) {

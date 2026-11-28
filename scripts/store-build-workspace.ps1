@@ -1,4 +1,13 @@
 # Shared containment for generated Store build state. No deletion is performed here.
+function Get-StoreBuildEnvironment([string]$RepoRootPath, [string]$FeatureTier, [bool]$Offline) {
+  $name = if ($FeatureTier -eq 'essential') { 'store-essential' } else { 'store' }
+  $root = Resolve-RepoBuildDirectory (Join-Path $RepoRootPath "dist\build-env\$name") $RepoRootPath
+  if ($Offline -and $FeatureTier -eq 'full' -and -not (Test-Path -LiteralPath (Join-Path $root 'Scripts\python.exe'))) {
+    return (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'MaineFamilyLawLLM\build-venvs\store')
+  }
+  return $root
+}
+
 function Resolve-RepoBuildDirectory([string]$PathText, [string]$RepoRootPath) {
   if (-not $PathText) { throw "Build directory is required." }
   $sep = [System.IO.Path]::DirectorySeparatorChar
