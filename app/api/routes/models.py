@@ -8,6 +8,8 @@ from fastapi import APIRouter, Header, HTTPException, Request
 
 from app.api.security import require_local_operator, review_response
 from legal.model_orchestration import AdaptiveRuntimePlanner, ModelControlCenter
+from legal.model_orchestration.hardware import profile_hardware
+from legal.model_orchestration.store import ModelStoreRootError
 from legal.security.local_request_firewall import evaluate_local_request
 from maine_family_law_llm.prose_sentinel import prepare_training_admission
 from maine_family_law_llm.runtime_kernel import ACTIVE_STATUSES, get_runtime_kernel
@@ -44,13 +46,19 @@ def _project_root() -> Path:
 def _center() -> ModelControlCenter:
     project_root = _project_root()
     model_store_root = os.environ.get("MFL_MODEL_STORE_ROOT") or None
-    return ModelControlCenter(
-        project_root=project_root,
-        role_catalog_path=project_root / "configs" / "maine_model_roles.json",
-        admission_policy_path=project_root / "configs" / "maine_model_admission_policy.json",
-        registry_seed_path=project_root / "configs" / "maine_model_registry.seed.json",
-        store_root=model_store_root,
-    )
+    try:
+        return ModelControlCenter(
+            project_root=project_root,
+            role_catalog_path=project_root / "configs" / "maine_model_roles.json",
+            admission_policy_path=project_root / "configs" / "maine_model_admission_policy.json",
+            registry_seed_path=project_root / "configs" / "maine_model_registry.seed.json",
+            store_root=model_store_root,
+        )
+    except (ModelStoreRootError, OSError, ValueError, TypeError, KeyError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "model_control_unavailable", "review_required": True},
+        ) from exc
 
 
 def _sanitize_payload(value: Any) -> Any:
@@ -256,7 +264,7 @@ def hardware_profile(
 ):
     _enforce_local_request(request)
     _require_role(x_user_role)
-    payload = _center().refresh_hardware()
+    payload = profile_hardware(_project_root()).as_dict()
     return review_response(
         "GET /api/hardware/profile", "hardware_profile", _sanitize_payload(payload)
     )

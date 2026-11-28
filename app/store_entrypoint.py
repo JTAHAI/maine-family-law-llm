@@ -62,7 +62,6 @@ def _run_smoke_workflow(output_path: Path | None = None) -> dict[str, object]:
     # pass MFL_RUNTIME_MODE=source so their loopback state cannot collide with
     # an installed package.
     context = configure_runtime_environment(build_runtime_context())
-    service = ensure_local_service(context)
     from maine_family_law_llm.case_corpus_builder import create_sample_case_build
     from maine_family_law_llm.local_corpus_index import local_ocr_engine_status
 
@@ -77,16 +76,21 @@ def _run_smoke_workflow(output_path: Path | None = None) -> dict[str, object]:
         output_root=smoke_case_root.parent,
         case_name="Store Smoke Example Family Matter",
     )
-    answer_payload = _post_json(
-        service.url + "api/ask",
-        {
-            "question": (
-                "What Maine sources should I check before drafting a parental rights motion?"
-            ),
-            "answer_style": "plain_language",
-            "matter_context": "",
-        },
-    )
+    service = ensure_local_service(context)
+    try:
+        answer_payload = _post_json(
+            service.url + "api/ask",
+            {
+                "question": (
+                    "What Maine sources should I check before drafting a parental rights motion?"
+                ),
+                "answer_style": "plain_language",
+                "matter_context": "",
+            },
+        )
+    finally:
+        if service.started_now:
+            stop_local_service(context)
     links = local_about_links(context)
     ocr_engine = local_ocr_engine_status()
     result = {
@@ -112,7 +116,6 @@ def _run_smoke_workflow(output_path: Path | None = None) -> dict[str, object]:
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
-    stop_local_service(context)
     return result
 
 

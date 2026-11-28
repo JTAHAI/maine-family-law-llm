@@ -5,7 +5,10 @@ import os
 import importlib.util
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from xml.etree import ElementTree
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -235,6 +238,29 @@ def test_store_smoke_workflow_reports_actual_bundle_boundary(tmp_path, monkeypat
         Path(payload["bundle_root"])
     )
     assert payload["external_data_boundary_verification"] is expected_external
+
+
+@pytest.mark.parametrize("started_now", [True, False])
+def test_store_smoke_request_failure_only_stops_its_own_service(tmp_path, monkeypatch, started_now):
+    from app import store_entrypoint as entry
+    from maine_family_law_llm import case_corpus_builder
+
+    context = SimpleNamespace(runtime_data_root=tmp_path, bundle_root=tmp_path / "bundle")
+    service = SimpleNamespace(url="http://127.0.0.1:8000/", started_now=started_now)
+    stopped = []
+    monkeypatch.setattr(entry, "build_runtime_context", lambda: context)
+    monkeypatch.setattr(entry, "configure_runtime_environment", lambda ctx: ctx)
+    monkeypatch.setattr(case_corpus_builder, "create_sample_case_build", lambda *a, **kw: object())
+    monkeypatch.setattr(entry, "ensure_local_service", lambda ctx: service)
+    monkeypatch.setattr(entry, "stop_local_service", stopped.append)
+
+    def unavailable(*args):
+        raise OSError("synthetic request failure")
+
+    monkeypatch.setattr(entry, "_post_json", unavailable)
+    with pytest.raises(OSError, match="synthetic request failure"):
+        entry._run_smoke_workflow()
+    assert stopped == ([context] if started_now else [])
 
 
 def test_uninstall_script_does_not_delete_user_external_case_folders() -> None:
