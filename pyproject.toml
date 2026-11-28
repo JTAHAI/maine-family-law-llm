@@ -7,8 +7,8 @@ name = "maine-family-law-llm"
 version = "9.0.3"
 description = "Local-first Maine family-law research, evidence, drafting, and optional loopback local-model workbench with exact context approval and provenance receipts"
 readme = "README.md"
-license = {file = "LICENSE.md"}
-classifiers = ["License :: OSI Approved :: Apache Software License"]
+license = "Apache-2.0"
+license-files = ["LICENSE.md", "NOTICE", "NOTICE.md", "THIRD_PARTY_NOTICES.md", "licenses/*"]
 requires-python = ">=3.11"
 dependencies = [
   "pypdf>=6.16.1,<7",
@@ -59,9 +59,6 @@ release-hardening = [
   "opentelemetry-sdk>=1.42.1,<2",
   "Pillow>=13.0.0,<14",
 ]
-
-[tool.setuptools]
-license-files = ["LICENSE.md", "NOTICE", "NOTICE.md", "THIRD_PARTY_NOTICES.md", "licenses/*"]
 
 [tool.setuptools.packages.find]
 where = [".", "src"]
