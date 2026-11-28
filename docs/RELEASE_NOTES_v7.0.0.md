@@ -1,6 +1,6 @@
 # Maine Family Law LLM v7.0.0
 
-v7.0.0 is the current Microsoft Store and source release, focused on dependable local workflows, exact-source review, local privacy, and a broad family-law workbench catalog.
+These archived notes describe the v7 Maine release. See the project site for the current source and distribution status.
 
 ## Included
 

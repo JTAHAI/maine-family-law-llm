@@ -3,94 +3,47 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0a2d49">
+  <meta name="theme-color" content="#102b43">
   <meta name="description" content="{{ page.description | default: site.description | escape }}">
   <meta property="og:title" content="{{ page.title | default: site.title | escape }}">
   <meta property="og:description" content="{{ page.description | default: site.description | escape }}">
   <meta property="og:type" content="website">
   <meta property="og:url" content="{{ page.url | absolute_url }}">
-  <title>{% if page.title %}{{ page.title }} · {% endif %}{{ site.title }}</title>
+  <meta property="og:image" content="{{ '/assets/brand/focaf-mark.png' | absolute_url }}">
+  <link rel="canonical" href="{{ page.url | absolute_url }}">
+  <link rel="icon" type="image/png" href="{{ '/assets/brand/focaf-mark.png' | relative_url }}">
   <link rel="stylesheet" href="{{ '/assets/css/site.css' | relative_url }}">
+  <title>{% if page.url != '/' %}{{ page.title | escape }} · {% endif %}{{ site.title }}</title>
 </head>
-<body>
+<body class="edition-me">
   <a class="skip-link" href="#main-content">Skip to content</a>
-
-  <div class="safety-strip" role="note">
-    <div class="shell safety-strip__inner">
-      <span><strong>Immediate danger?</strong> Call 911. Crisis support: call or text 988. Maine services: dial 211.</span>
-      <span>This project is not a hotline or legal advice.</span>
-    </div>
-  </div>
-
   <header class="site-header">
     <div class="shell header-grid">
-      <a class="brand" href="{{ '/' | relative_url }}" aria-label="Maine Family Law LLM home">
-        <svg class="brand-mark" viewBox="0 0 120 120" role="img" aria-label="FOCaF Family Law LLM mark">
-          <rect x="9" y="32" width="54" height="54" rx="2" fill="none" stroke="currentColor" stroke-width="7"/>
-          <rect x="57" y="9" width="54" height="54" rx="2" fill="none" stroke="currentColor" stroke-width="7" opacity=".95"/>
-          <rect x="57" y="57" width="54" height="54" rx="2" fill="none" stroke="currentColor" stroke-width="7" opacity=".95"/>
-          <path d="M45 30h23v9H54v12h12v9H54v25h-9z" fill="currentColor"/>
-        </svg>
-        <span class="brand-copy">
-          <span class="brand-kicker">For Our Children &amp; Families</span>
-          <span class="brand-title">Maine Family Law LLM</span>
-        </span>
+      <a class="brand" href="{{ '/' | relative_url }}" aria-label="{{ site.title }} home">
+        <img class="brand-mark" src="{{ '/assets/brand/focaf-mark.png' | relative_url }}" width="48" height="48" alt="">
+        <span class="brand-title">{{ site.title }}</span>
       </a>
-
-      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav">Menu</button>
+      <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="site-nav" hidden>Menu</button>
       <nav id="site-nav" class="site-nav" aria-label="Primary navigation">
-        <a href="{{ '/' | relative_url }}">Home</a>
-        <a href="{{ '/getting-started/' | relative_url }}">Get started</a>
-        <a href="{{ '/features/' | relative_url }}">v7 features</a>
-        <a href="{{ '/release-status/' | relative_url }}">v7 status</a>
-        <a href="{{ '/safety/' | relative_url }}">Safety &amp; data</a>
-        <a href="{{ '/privacy/' | relative_url }}">Privacy</a>
-        <a class="nav-cta" href="https://apps.microsoft.com/detail/9NV67WCQW0DM">Get v7 free</a>
+        <a href="{{ '/getting-started/' | relative_url }}"{% if page.url == '/getting-started/' %} aria-current="page"{% endif %}>Get started</a>
+        <a href="{{ '/features/' | relative_url }}"{% if page.url == '/features/' %} aria-current="page"{% endif %}>Capabilities</a>
+        <a href="{{ '/release-status/' | relative_url }}"{% if page.url == '/release-status/' %} aria-current="page"{% endif %}>Release status</a>
+        <a href="{{ '/safety/' | relative_url }}"{% if page.url == '/safety/' %} aria-current="page"{% endif %}>Safety</a>
+        <a href="{{ '/privacy/' | relative_url }}"{% if page.url == '/privacy/' %} aria-current="page"{% endif %}>Privacy</a>
       </nav>
     </div>
   </header>
-
-  <main id="main-content">
+  <main id="main-content" tabindex="-1">
     {{ content }}
   </main>
-
   <footer class="site-footer">
     <div class="shell footer-grid">
-      <div>
-        <div class="footer-brand">Maine Family Law LLM</div>
-        <p>Open-source, local-first legal-information and record-organization software. Review required. Not legal advice.</p>
-      </div>
-      <div>
-        <h2>Project</h2>
-        <a href="https://apps.microsoft.com/detail/9NV67WCQW0DM">Download v7 from Microsoft Store</a>
-        <a href="{{ '/release-status/' | relative_url }}">v7 release status</a>
-        <a href="{{ '/getting-started/' | relative_url }}">Getting-started guide</a>
-        <a href="{{ site.github_url }}">Source code on GitHub</a>
-        <a href="{{ '/fork-your-state/' | relative_url }}">Build one for your state</a>
-        <a href="{{ '/privacy/' | relative_url }}">Privacy policy</a>
-      </div>
-      <div>
-        <h2>FOCaF</h2>
-        <a href="{{ site.brand.url }}">For Our Children &amp; Families</a>
-        <p>Practical family help, Maine resources, and public education.</p>
-      </div>
+      <div><p class="footer-brand">{{ site.title }}</p><p>Open-source software for legal information and local record review. Human review is required. This project does not provide legal advice.</p></div>
+      <div><h2>Project</h2><a href="{{ site.github_url }}">Source on GitHub</a><a href="{{ '/release-status/' | relative_url }}">Release status</a><a href="{{ '/fork-your-state/' | relative_url }}">Fork for your state</a></div>
+      <div><h2>Related projects</h2><a href="https://jtahai.github.io/nh-family-law-llm/">New Hampshire Family Law LLM</a><a href="{{ site.brand.url }}">For Our Children &amp; Families</a><a href="https://github.com/JTAHAI/family-law-core">Family Law Core</a></div>
     </div>
-    <div class="shell footer-bottom">
-      <span>© 2026 TAHAI / For Our Children &amp; Families</span>
-      <span>Not affiliated with the Maine Judicial Branch, any court, Microsoft, or any government agency.</span>
-    </div>
+    <div class="shell footer-bottom">Independent project. No affiliation with the Maine Judicial Branch or any court.</div>
   </footer>
-
-  <script>
-    const toggle = document.querySelector('.nav-toggle');
-    const nav = document.querySelector('#site-nav');
-    if (toggle && nav) {
-      toggle.addEventListener('click', () => {
-        const expanded = toggle.getAttribute('aria-expanded') === 'true';
-        toggle.setAttribute('aria-expanded', String(!expanded));
-        nav.classList.toggle('is-open', !expanded);
-      });
-    }
-  </script>
+  <script src="{{ '/assets/js/navigation.js' | relative_url }}" defer></script>
 </body>
 </html>
