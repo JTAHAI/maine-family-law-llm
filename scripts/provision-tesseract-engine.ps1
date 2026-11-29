@@ -6,13 +6,16 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $baseline = "ec48c11eae9448c8c6e7739d93e06fa2433aa95f"
 $version = "5.5.4"
 $cache = Resolve-RepoBuildDirectory (Join-Path $repo "dist\ocr") $repo
-$runtime = Resolve-RepoBuildDirectory (Join-Path $cache "runtime-5.5.4-headless") $repo
-$receiptPath = Join-Path $cache "receipt-headless.json"
+$runtime = Resolve-RepoBuildDirectory (Join-Path $cache "runtime-5.5.4-no-debug-shell") $repo
+$receiptPath = Join-Path $cache "receipt-no-debug-shell.json"
 $manifest = Join-Path $repo "store\native\tesseract"
 $triplets = Join-Path $repo "store\native\triplets"
 $triplet = "x64-windows-static-release"
 $manifestHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $manifest "vcpkg.json")).Hash.ToLowerInvariant()
 $tripletHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $triplets "$triplet.cmake")).Hash.ToLowerInvariant()
+$shellPatch = Join-Path $repo "store\native\leptonica\disable-external-debug-commands.patch"
+$shellPatchHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $shellPatch).Hash.ToLowerInvariant()
+$recipeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $PSCommandPath).Hash.ToLowerInvariant()
 $env:VCPKG_DISABLE_METRICS = "1"
 
 function Assert-RegularInput([string]$Path) {
@@ -27,7 +30,8 @@ function Assert-RegularInput([string]$Path) {
 if (Test-Path -LiteralPath $receiptPath -PathType Leaf) {
   Assert-RegularInput $receiptPath
   $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-  if ($receipt.schema -cne "family_law_ocr_build.v3" -or $receipt.graphics_disabled -ne $true -or
+  if ($receipt.schema -cne "family_law_ocr_build.v4" -or $receipt.graphics_disabled -ne $true -or
+      $receipt.shell_patch_sha256 -cne $shellPatchHash -or $receipt.recipe_sha256 -cne $recipeHash -or
       $receipt.manifest_sha256 -cne $manifestHash -or $receipt.triplet_sha256 -cne $tripletHash -or
       $receipt.version -cne $version -or $receipt.vcpkg_baseline -cne $baseline -or
       -not $receipt.files -or $receipt.files.Count -lt 5) {
@@ -77,10 +81,28 @@ if ($LASTEXITCODE -ne 0 -or $dirty.Count) { throw "Modified OCR tool source refu
 $env:VCPKG_ROOT = $toolRoot
 & (Join-Path $toolRoot "bootstrap-vcpkg.bat") -disableMetrics | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "Pinned OCR dependency tool bootstrap failed." }
-$installed = Join-Path $cache "installed-headless"
+# Reuse the pinned upstream port and apply our patch only to the OCR dependency.
+$overlay = Resolve-RepoBuildDirectory (Join-Path $cache "overlay-no-debug-shell") $repo
+$port = Join-Path $overlay "leptonica"
+New-Item -ItemType Directory -Force -Path $port | Out-Null
+$utf8 = [Text.UTF8Encoding]::new($false)
+foreach ($fileName in @("vcpkg.json", "fix-pc-and-config.patch", "portfile.cmake")) {
+  $lines = @(& git -C $toolRoot show "${baseline}:ports/leptonica/$fileName")
+  if ($LASTEXITCODE -ne 0 -or -not $lines.Count) { throw "Pinned Leptonica port source is missing." }
+  if ($fileName -eq "portfile.cmake") {
+    $patchLine = "        fix-pc-and-config.patch"
+    if (@($lines | Where-Object { $_ -ceq $patchLine }).Count -ne 1) {
+      throw "Unexpected pinned Leptonica patch list."
+    }
+    $lines = (($lines -join "`n").Replace($patchLine, "$patchLine`n        disable-external-debug-commands.patch")) -split "`n"
+  }
+  [IO.File]::WriteAllText((Join-Path $port $fileName), ($lines -join "`n") + "`n", $utf8)
+}
+Copy-Item -LiteralPath $shellPatch -Destination $port -Force
+$installed = Join-Path $cache "installed-no-debug-shell"
 & (Join-Path $toolRoot "vcpkg.exe") install "--x-manifest-root=$manifest" `
-  "--x-install-root=$installed" "--x-buildtrees-root=$cache\b-headless" `
-  "--x-packages-root=$cache\p-headless" "--downloads-root=$cache\downloads" `
+  "--x-install-root=$installed" "--x-buildtrees-root=$cache\b-shellfree" `
+  "--x-packages-root=$cache\p-shellfree" "--downloads-root=$cache\downloads" "--overlay-ports=$overlay" `
   "--overlay-triplets=$triplets" "--triplet=$triplet" "--binarysource=clear" --disable-metrics | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "Pinned security-fixed OCR source build failed." }
 $prefix = Join-Path $installed $triplet
@@ -129,8 +151,9 @@ $files = @(Get-ChildItem -LiteralPath $runtime -Recurse -File | ForEach-Object {
   @{path=$_.FullName.Substring($runtime.Length + 1).Replace('\','/');
     sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
 })
-@{schema="family_law_ocr_build.v3"; version=$version; vcpkg_baseline=$baseline;
+@{schema="family_law_ocr_build.v4"; version=$version; vcpkg_baseline=$baseline;
   graphics_disabled=$true; manifest_sha256=$manifestHash; triplet_sha256=$tripletHash;
+  shell_patch_sha256=$shellPatchHash; recipe_sha256=$recipeHash;
   model_commit=$modelsCommit; files=$files; source_built=$true; native_url_reading=$false;
   installer_executed=$false; runtime_downloads=$false; legal_review_verified=$false} |
   ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $receiptPath -Encoding UTF8
