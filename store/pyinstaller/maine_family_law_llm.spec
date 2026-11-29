@@ -307,7 +307,18 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-exe = EXE(
+class StoreEXE(EXE):
+    def _bootloader_file(self, exe, extension=None):
+        local = os.environ.get("FAMILY_LAW_WINDOWS_ONEDIR_BOOTLOADER")
+        if not local:
+            return super()._bootloader_file(exe, extension)
+        if sys.platform != "win32" or self.console or self.debug or not self.exclude_binaries:
+            raise ValueError("The Windows Store bootloader supports release windowed onedir only.")
+        path = Path(local).resolve(strict=True)
+        return str(path)
+
+
+exe = StoreEXE(
     pyz,
     a.scripts,
     [],
