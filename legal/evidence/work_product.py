@@ -165,8 +165,10 @@ def _clean_text(value: Any, *, limit: int = MAX_RECORD_TEXT_CHARS) -> str:
 
 
 def _record_text(row: dict[str, Any]) -> tuple[str, str]:
-    for key in ("text", "derived_text", "content", "text_excerpt", "snippet"):
+    for key in ("text_content", "text", "derived_text", "content", "text_excerpt", "snippet"):
         value = row.get(key)
+        if key == "text_excerpt" and str(value or "").startswith("Inventory-only ") and not row.get("text_content"):
+            continue
         if isinstance(value, str) and value.strip():
             return value[:MAX_RECORD_TEXT_CHARS], key
     return "", "none"
@@ -314,7 +316,7 @@ def _timeline(records: Sequence[dict[str, Any]], focus_terms: Sequence[str]) -> 
                         "end_exclusive": True,
                         "span_basis": record["span_basis"],
                     },
-                    "confidence": 0.9 if record["text_field"] in {"text", "derived_text", "content"} else 0.65,
+                    "confidence": 0.9 if record["text_field"] in {"text_content", "text", "derived_text", "content"} else 0.65,
                     "review_required": True,
                     "does_not_prove": "The indexed record states or displays this date; that alone does not prove the event occurred as described.",
                 })

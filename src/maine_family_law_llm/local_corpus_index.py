@@ -675,7 +675,7 @@ def rebuild_local_content_index(case_root: Path) -> dict[str, Any]:
                     "ocr_status": parsed.ocr_status,
                     "page_count": parsed.page_count or row.get("page_count", 0),
                     "text_content": parsed.text,
-                    "text_excerpt": parsed.text[:1200] or row.get("text_excerpt", ""),
+                    "text_excerpt": parsed.text[:1200],
                     "parser_metadata": metadata,
                 }
             )

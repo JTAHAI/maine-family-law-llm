@@ -179,8 +179,10 @@ def _source_display(value: Any) -> str:
 
 
 def _record_text(row: dict[str, Any]) -> str:
-    for key in ("text", "derived_text", "content", "text_excerpt", "snippet"):
+    for key in ("text_content", "text", "derived_text", "content", "text_excerpt", "snippet"):
         value = row.get(key)
+        if key == "text_excerpt" and str(value or "").startswith("Inventory-only ") and not row.get("text_content"):
+            continue
         if isinstance(value, str) and value.strip():
             return value
     return ""
@@ -927,7 +929,7 @@ class EvidenceReviewStore:
                 warnings.append(f"record_text_missing:{evidence_id}")
             if len(text) > _MAX_TEXT:
                 warnings.append(f"record_text_truncated:{evidence_id}")
-            field = next((name for name in ("text", "derived_text", "content", "text_excerpt", "snippet")
+            field = next((name for name in ("text_content", "text", "derived_text", "content", "text_excerpt", "snippet")
                           if text and raw.get(name) == text), "")
             incomplete = bool(_INCOMPLETE_RE.search(" ".join(str(raw.get(k, "")) for k in
                               ("parser_status", "ocr_status", "archive_status", "processing_status"))))

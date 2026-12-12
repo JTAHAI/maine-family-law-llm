@@ -91,8 +91,10 @@ def _safe_locator(value: Any) -> str:
 
 
 def _record_text(row: dict[str, Any]) -> str:
-    for key in ("text", "derived_text", "content", "text_excerpt", "snippet"):
+    for key in ("text_content", "text", "derived_text", "content", "text_excerpt", "snippet"):
         value = row.get(key)
+        if key == "text_excerpt" and str(value or "").startswith("Inventory-only ") and not row.get("text_content"):
+            continue
         if isinstance(value, str) and value.strip():
             return value
     return ""
