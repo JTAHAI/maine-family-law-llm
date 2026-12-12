@@ -20,7 +20,7 @@ github_url: https://github.com/JTAHAI/maine-family-law-llm
 header_pages:
   - index.md
   - features.md
-  - RELEASE_STATUS_v7.0.0.md
+  - release-status.md
   - safety.md
   - fork-your-state.md
   - privacy.md
@@ -39,3 +39,10 @@ exclude:
   - dist
   - .venv
   - node_modules
+
+release:
+  source_version: "9.0.1"
+  package_version: "9.0.1.0"
+  source_ref: "89535c7e71b7f4d4e0ed23f48870bd043b1f8c87"
+  qualification_url: "https://github.com/JTAHAI/family-law-core/blob/8eb438f/docs/windows-qualification-c3a896a.md"
+  store_url: "https://apps.microsoft.com/detail/9NV67WCQW0DM"

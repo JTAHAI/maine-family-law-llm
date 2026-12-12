@@ -1,18 +1,18 @@
 ---
 layout: default
-title: v7.0.0 Release Status
-description: Current Microsoft Store availability and evidence-backed status of Maine Family Law LLM v7.0.0.
-permalink: /release-status/
+title: Archived v7.0.0 release status
+description: Historical Microsoft Store availability and evidence-backed status of Maine Family Law LLM v7.0.0.
+permalink: /release-status/v7/
 ---
 
 <section class="page-hero">
   <div class="shell">
     <div class="eyebrow">Current release · August 2026</div>
-    <h1>v7 is live on Microsoft Store.</h1>
-    <p class="lead">Maine Family Law LLM v7.0.0 is the current source release and is available as a free Windows download from the official Microsoft Store listing.</p>
+    <h1>Archived v7 release status.</h1>
+    <p class="lead">Maine Family Law LLM v7.0.0 was documented as a free Microsoft Store release. This page preserves the historical v7 record.</p>
     <div class="hero-actions">
-      <a class="button button--primary" href="https://apps.microsoft.com/detail/9NV67WCQW0DM">Download v7 free</a>
-      <a class="button button--secondary" href="{{ '/features/' | relative_url }}">Explore v7 features</a>
+      <a class="button button--primary" href="https://apps.microsoft.com/detail/9NV67WCQW0DM">Open the Maine Store listing</a>
+      <a class="button button--secondary" href="{{ '/features/' | relative_url }}">Explore current capabilities</a>
     </div>
   </div>
 </section>
@@ -56,9 +56,9 @@ permalink: /release-status/
 
   <div class="cta-band">
     <div>
-      <h2>Download v7, then review the complete catalog.</h2>
+      <h2>See the current release status.</h2>
       <p>Start with fictional or neutral sample material before importing private family records.</p>
     </div>
-    <a class="button button--warm" href="https://apps.microsoft.com/detail/9NV67WCQW0DM">Get v7</a>
+    <a class="button button--warm" href="https://apps.microsoft.com/detail/9NV67WCQW0DM">Open Store listing</a>
   </div>
 </div>
