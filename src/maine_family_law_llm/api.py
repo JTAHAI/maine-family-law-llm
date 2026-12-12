@@ -5111,7 +5111,7 @@ if FastAPI is not None:
     def local_authority_source(source_id: str, build_id: str | None = None) -> dict[str, Any]:
         try:
             payload = AuthorityLibraryService().get_source(source_id)
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):
             payload = _authority_unavailable()
         return _checked_authority_source(payload, build_id)
 
@@ -5126,7 +5126,7 @@ if FastAPI is not None:
             payload = AuthorityLibraryService().get_source_span(
                 source_id, start_offset=start_offset, end_offset=end_offset
             )
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):
             payload = _authority_unavailable()
         return _checked_authority_source(payload, build_id)
 
@@ -15544,7 +15544,7 @@ if FastAPI is not None:
                 )
             else:
                 payload = product.get_source(source_id)
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):
             payload = _authority_unavailable()
         if payload.get("status") == "pass" or build_id is not None:
             return _checked_authority_source(payload, build_id)

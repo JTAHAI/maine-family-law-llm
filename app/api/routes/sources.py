@@ -30,5 +30,9 @@ def list_sources(
 
 @router.get("/sources/{source_id}", summary="Fetch an admitted source card or bounded source text")
 def get_source(source_id: str, build_id: str | None = None):
-    payload = checked_authority_source(AuthorityLibraryService().get_source(source_id), build_id)
+    try:
+        source = AuthorityLibraryService().get_source(source_id)
+    except (ValueError, OSError, RuntimeError):
+        source = {"status": "blocked", "blockers": ["authority_store_unavailable_or_unverified"]}
+    payload = checked_authority_source(source, build_id)
     return review_response("GET /api/sources/{source_id}", "source_lookup", payload)

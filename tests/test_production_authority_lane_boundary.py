@@ -69,6 +69,29 @@ def test_legacy_source_routes_cannot_substitute_seeds_or_private_records(
     assert "fictional unadmitted authority" not in response.text
 
 
+@pytest.mark.parametrize("path", [
+    "/inspect-source/fictional-seed",
+    "/inspect-source/fictional-seed?start_offset=0&end_offset=10",
+    "/api/authority/sources/fictional-seed",
+    "/api/authority/sources/fictional-seed/span",
+    "/api/sources/fictional-seed",
+])
+def test_pinned_source_initialization_failure_stays_blocked(no_admitted_authority, monkeypatch, path):
+    from app.api.routes import sources
+    monkeypatch.setattr(api, "AuthorityLibraryService", api.AuthorityProductService)
+    monkeypatch.setattr(sources, "AuthorityLibraryService", api.AuthorityProductService)
+    from test_workbench_client import working_client
+    url = path + ("&" if "?" in path else "?") + "build_id=fixture-build"
+    if path.startswith("/api/sources/"):
+        assert TestClient(app).get(url).status_code == 403
+    with working_client(api, gateway=app) as client:
+        response = client.get(url)
+    assert response.status_code == 409, response.text[:250]
+    assert response.json()["detail"] == "authority_source_changed_or_unavailable"
+    assert "fictional unadmitted authority" not in response.text
+    assert not no_admitted_authority
+
+
 def test_admitted_source_contract_still_reaches_product_facade(monkeypatch):
     # A facade contract fixture, not a real admitted build or legal E2E evidence.
     calls = []
