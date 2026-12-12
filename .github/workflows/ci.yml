@@ -6,6 +6,33 @@ on:
     branches: [main]
   workflow_dispatch:
 jobs:
+  clean-desktop:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        extras: [api, 'api,dev']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Isolated launcher, health, workbench, owned stop and restart
+        shell: pwsh
+        run: |
+          $env:TEMP = $env:TMP = $env:TMPDIR = (New-Item -ItemType Directory -Force dist/desktop/tmp).FullName
+          $env:PIP_CACHE_DIR = Join-Path $env:TEMP 'pip'
+          $env:PYTHONNOUSERSITE = '1'
+          $env:PYTHONPATH = $null
+          python -I -m venv dist/desktop/venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $python = (Resolve-Path dist/desktop/venv/Scripts/python.exe).Path
+          & $python -I -m pip install -e '.[${{ matrix.extras }}]'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -m pip check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $python -I -B scripts/check-desktop-install.py
   hygiene-and-tests:
     runs-on: ubuntu-latest
     steps:
