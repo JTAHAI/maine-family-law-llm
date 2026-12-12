@@ -173,3 +173,42 @@ def test_curated_qwen_runs_through_canonical_api_with_fictional_matter(
         assert "no legal authority or court finding exists" not in answer
     assert "m.r.s." not in answer and "v. " not in answer
     assert payload["model"]["provider_id"] == "curated_ollama_reasoning"
+    admission = payload["model"]["admission"]
+    assert admission["production_admitted"] is False
+    assert admission["artifact_identity_status"] == "verified_installed_loopback"
+    assert len(admission["artifact_identity"]["identity_sha256"]) == 64
+    assert payload["provenance_receipt"]["review_required"] is True
+
+
+@pytest.mark.skipif(not _RUN_REAL, reason="requires an already-installed local Qwen and explicit opt-in")
+@pytest.mark.parametrize("model", ["qwen3:4b", "qwen3:8b"])
+def test_cancel_real_generation_then_reopen_without_stopping_shared_runtime(model, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from legal.agent_runtime.providers import CuratedOllamaReasoningClient, LocalModelError
+    from legal.local_ai.installer import WindowsBackend
+
+    client = CuratedOllamaReasoningClient(model_name=model, capability="evidence_review", timeout_seconds=180)
+    identity = client.refresh_artifact_identity()
+    dispatched = Event()
+    received = Event()
+    send = client._http.post_json
+
+    def observe(path, body):
+        if "prompt" in body:
+            dispatched.set()
+        reply = send(path, body)
+        if "prompt" in body and reply.get("done") is True and reply.get("model") == identity["tag"]:
+            received.set()
+        return reply
+
+    monkeypatch.setattr(client._http, "post_json", observe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(client.generate_response, "Copy the whole passage. [1] Record body: Fictional day one.")
+        assert dispatched.wait(5)
+        assert client.cancel()["review_required"] is True
+        with pytest.raises(LocalModelError) as exc:
+            work.result(timeout=190)
+    assert received.is_set() and exc.value.code == "local_model_generation_canceled"
+    WindowsBackend().smoke(model)
+    assert CuratedOllamaReasoningClient(model_name=model).refresh_artifact_identity() == identity

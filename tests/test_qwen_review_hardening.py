@@ -20,6 +20,38 @@ def response(**overrides):
     }
 
 
+def test_evidence_contract_explains_selected_versus_unquoted_records():
+    contract = CuratedOllamaReasoningClient(capability="evidence_review")._structured_contract_suffix()
+    assert "selected_excerpt for EVERY quoted record" in contract
+    assert "unquoted record" in contract
+
+
+def test_only_digest_pinned_alternate_tag_can_serve_the_requested_profile(monkeypatch):
+    from legal.local_ai.installer import MODELS
+    tag = "qwen3:4b-thinking-2507-q4_K_M"
+    client = CuratedOllamaReasoningClient()
+    row = {"name": tag, "digest": MODELS["qwen3:4b"]["sha256"], "size": 2497293931}
+    inventory = [row]
+    monkeypatch.setattr(client._http, "get_json", lambda _: {"models": inventory})
+    sent = []
+    monkeypatch.setattr(client._http, "post_json", lambda _, body:
+                        sent.append(body["model"]) or response(model=tag))
+    assert client.refresh_artifact_identity()["tag"] == tag
+    assert client.generate_response("Fictional review").model_id == "qwen3:4b"
+    client.cancel()
+    assert sent == [tag, tag]
+    inventory.append(row)
+    with pytest.raises(LocalModelError):
+        client.refresh_artifact_identity()
+    inventory.pop()
+    row["digest"] = "a" * 64
+    with pytest.raises(LocalModelError):
+        client.refresh_artifact_identity()
+    row.update(name="qwen3:4b-instruct", digest=MODELS["qwen3:4b"]["sha256"])
+    with pytest.raises(LocalModelError):
+        client.refresh_artifact_identity()
+
+
 @pytest.mark.parametrize(
     "overrides,code",
     [

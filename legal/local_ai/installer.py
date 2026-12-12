@@ -28,6 +28,7 @@ from .setup import LocalAiSetupError, LocalAiSetupStore, _canonical, _digest, _n
 GIB = 1024**3
 MODELS = {
     "qwen3:4b": {"label": "Standard local AI (4B)", "bytes": 2497293444,
+                 "alternate": "qwen3:4b-thinking-2507-q4_K_M",
                  "sha256": "359d7dd4bcdab3d86b87d73ac27966f4dbb9f5efdfcc75d34a8764a09474fae7",
                  "ram": 6 * GIB, "vram": 4 * GIB},
     "qwen3:8b": {"label": "More capable local AI (8B)", "bytes": 5225387677,
@@ -123,38 +124,84 @@ def installed_models():
         rows = value.get("models")
         if not isinstance(rows, list) or len(rows) > 4096:
             raise LocalAiSetupError("local_ai_inventory_invalid")
-        return True, {row.get("name"): str(row.get("digest", "")).removeprefix("sha256:")
-                      for row in rows if isinstance(row, dict)}
+        inventory = {}
+        for row in rows:
+            name = (row.get("name") or row.get("model")) if isinstance(row, dict) else None
+            if not isinstance(name, str) or not name or name in inventory:
+                raise LocalAiSetupError("local_ai_inventory_invalid")
+            inventory[name] = str(row.get("digest", "")).lower().removeprefix("sha256:")
+        return True, inventory
     except (URLError, OSError):
         return False, {}
+
+
+def resolved_tag(model, inventory):
+    """Never select an arbitrary inventory name or shadow a conflicting primary tag."""
+    spec = model_profile(model)
+    alternate = spec.get("alternate")
+    if model not in inventory and alternate and inventory.get(alternate) == spec["sha256"]:
+        return alternate
+    return model
+
+
+def _stored_model(model):
+    """Offline inventory hint only. Do not hash GB of data or start a service during preview."""
+    spec = model_profile(model)
+    root = model_root()
+    for tag in (model, spec.get("alternate")):
+        if not tag:
+            continue
+        manifest = root / "manifests/registry.ollama.ai/library/qwen3" / tag.split(":")[1]
+        if not manifest.is_file():
+            continue
+        if manifest.is_symlink() or manifest.stat().st_size > 1024 * 1024:
+            return tag, "invalid_manifest"
+        raw = manifest.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != spec["sha256"]:
+            return tag, "revision_mismatch"
+        document = json.loads(raw)
+        for layer in [document["config"], *document["layers"]]:
+            blob_id = str(layer.get("digest", ""))
+            if not re.fullmatch(r"sha256:[a-f0-9]{64}", blob_id):
+                return tag, "invalid_manifest"
+            blob = root / "blobs" / blob_id.replace(":", "-")
+            if not blob.is_file() or blob.is_symlink() or blob.stat().st_size != layer.get("size"):
+                return tag, "incomplete_installation"
+        return tag, "stored"
+    return model, "model_absent"
 
 
 def inspect_model(model, root):
     spec = model_profile(model)
     running, installed = installed_models()
     path = engine_path()
-    digest = installed.get(model)
-    # A stopped runtime can still have the requested model. This is only an
-    # inventory hint; /api/tags is rechecked after starting the signed engine.
-    if not running:
-        manifest = model_root() / "manifests/registry.ollama.ai/library/qwen3" / model.split(":")[1]
-        if manifest.is_file() and not manifest.is_symlink() and manifest.stat().st_size <= 1024 * 1024:
-            raw = manifest.read_bytes()
-            digest = hashlib.sha256(raw).hexdigest()
-            if digest == spec["sha256"]:
-                # A manifest alone is not an installed model: interrupted pulls
-                # may leave it without all of its content-addressed blobs.
-                document = json.loads(raw)
-                layers = [document.get("config", {}), *document.get("layers", [])]
-                for layer in layers:
-                    blob_id = str(layer.get("digest", ""))
-                    if not re.fullmatch(r"sha256:[a-f0-9]{64}", blob_id):
-                        digest = None
-                        break
-                    blob = model_root() / "blobs" / blob_id.replace(":", "-")
-                    if not blob.is_file() or blob.is_symlink() or blob.stat().st_size != layer.get("size"):
-                        digest = None
-                        break
+    tag = resolved_tag(model, installed)
+    runtime_status = "running" if running else ("endpoint_unreachable" if path else "runtime_unavailable")
+    if tag in installed:
+        status = "available" if installed[tag] == spec["sha256"] else "revision_mismatch"
+    else:
+        try:
+            tag, status = _stored_model(model)
+        except (OSError, ValueError, TypeError, KeyError):
+            status = "invalid_manifest"
+        if running and status == "stored":
+            status = "model_profile_mismatch"
+        elif status == "model_absent" and any(name.startswith(model + "-") for name in installed):
+            status = "tag_mismatch"
+    guidance = {
+        "model_profile_mismatch": "The files exist, but this Ollama service cannot see them. Restart Ollama under the profile that owns the files and check again.",
+        "tag_mismatch": "A different variant is installed. It will not be substituted or changed.",
+        "incomplete_installation": "Some model files are missing. Confirm setup to retry the download.",
+        "revision_mismatch": "This model has a different revision. It will not be overwritten.",
+        "invalid_manifest": "Ollama could not verify its stored model. Check the installation before trying again.",
+        "stored": "Files found. Start Ollama to verify the model before use.",
+        "available": "Reusing the installed model. No download needed.",
+        "model_absent": "The selected model is not in this local inventory.",
+    }[status]
+    if runtime_status == "endpoint_unreachable":
+        guidance += " Ollama is installed but not responding. Confirm setup to try starting it."
+    elif runtime_status == "runtime_unavailable":
+        guidance += " Ollama needs to be installed first."
     hardware = profile_hardware(root).as_dict()
     ram, vram = int(hardware.get("available_memory_bytes") or 0), int(hardware.get("available_vram_bytes") or 0)
     fits = ram >= spec["ram"] or (vram >= spec["vram"] and ram >= 2 * GIB)
@@ -163,10 +210,12 @@ def inspect_model(model, root):
         blockers.append("windows_x64_required")
     if not fits:
         blockers.append("insufficient_available_memory")
-    if digest and digest != spec["sha256"]:
+    if status in {"invalid_manifest", "model_profile_mismatch"}:
+        blockers.append(status)
+    if status == "revision_mismatch":
         blockers.append("existing_model_revision_differs_no_overwrite")
     engine_missing = path is None and not running
-    model_missing = not digest
+    model_missing = status in {"model_absent", "tag_mismatch", "incomplete_installation"}
     # Count both allocations when they share a volume. Include installer cache,
     # expanded engine and a reserve; Ollama owns its resumable model cache.
     needs = [(Path(root), INSTALLER_BYTES + GIB if engine_missing else 256 * 1024**2),
@@ -181,7 +230,8 @@ def inspect_model(model, root):
     if any(free_bytes(destination) < amount for destination, amount in volumes.values()):
         blockers.append("insufficient_disk_space")
     return {"model": model, "label": spec["label"], "runtime_running": running,
-            "engine_installed": bool(path) or running, "model_installed": digest == spec["sha256"],
+            "engine_installed": bool(path) or running, "model_installed": status in {"available", "stored"},
+            "resolved_tag": tag, "runtime_status": runtime_status, "model_status": status, "guidance": guidance,
             "download_bytes": (INSTALLER_BYTES if engine_missing else 0) + (spec["bytes"] if model_missing else 0),
             "required_disk_bytes": sum(amount for _, amount in volumes.values()),
             "eligible": not blockers, "blockers": blockers, "review_required": True,
@@ -273,9 +323,12 @@ class WindowsBackend:
 
     def ensure_model(self, model, cancel, update):
         expected = model_profile(model)["sha256"]
-        _, inventory = installed_models()
-        if inventory.get(model):
-            if inventory[model] != expected:
+        running, inventory = installed_models()
+        if not running:
+            raise LocalAiSetupError("local_ai_endpoint_unreachable")
+        tag = resolved_tag(model, inventory)
+        if tag in inventory:
+            if inventory[tag] != expected:
                 raise LocalAiSetupError("existing_model_revision_differs_no_overwrite")
             update("model_reused", "This model is already installed. No model download needed.")
             return
@@ -311,10 +364,14 @@ class WindowsBackend:
         # Fictional transport/quotation smoke only, never legal-quality evidence.
         from legal.agent_runtime.providers import CuratedOllamaReasoningClient
         quote = "The fictional meeting is proposed for Tuesday. No agreement is recorded."
-        answer = CuratedOllamaReasoningClient(model_name=model, capability="evidence_review", timeout_seconds=180).generate_response(
+        client = CuratedOllamaReasoningClient(model_name=model, capability="evidence_review", timeout_seconds=180)
+        identity = client.refresh_artifact_identity()
+        if identity["digest"] != "sha256:" + model_profile(model)["sha256"]:
+            raise LocalAiSetupError("local_ai_model_hash_mismatch")
+        answer = client.generate_response(
             "Review this fictional record. Copy the full record body, preserving its qualification.\n"
             "[1] Record body: " + quote)
-        if list(answer.excerpts) != [{"reference": 1, "quote": quote}]:
+        if client.refresh_artifact_identity() != identity or list(answer.excerpts) != [{"reference": 1, "quote": quote}]:
             raise LocalAiSetupError("local_ai_model_smoke_failed")
 
 
@@ -399,7 +456,12 @@ class InstallService:
                 if cancel.is_set():
                     raise Cancelled()
                 update("testing", "Checking a fictional response. Your matter is not part of this test.")
-                self.backend.smoke(state["model"])
+                try:
+                    self.backend.smoke(state["model"])
+                except (LocalAiSetupError, Cancelled):
+                    raise
+                except Exception as exc:
+                    raise LocalAiSetupError("local_ai_model_smoke_failed") from exc
                 if cancel.is_set():
                     raise Cancelled()
                 update("ready", "Local AI is ready on this computer. Choose Use in chat. Every result still needs review.")
@@ -408,7 +470,13 @@ class InstallService:
         except Exception as exc:
             with self.lock:
                 state["error_code"] = exc.code if isinstance(exc, LocalAiSetupError) else "local_ai_setup_failed"
-            update("failed", "Setup could not finish. Your records and existing models are unchanged. Check your connection or free space, then try again.")
+            message = {
+                "local_ai_model_smoke_failed": "The model did not pass its fictional review. Keep using basic chat and retry the test after restarting Ollama.",
+                "local_ai_endpoint_unreachable": "Ollama is not responding. Start it under this profile and check again.",
+                "model_profile_mismatch": "Ollama cannot see the existing files. Restart it under the profile that owns the model.",
+                "local_ai_model_hash_mismatch": "The installed model differs from the expected revision. Use basic chat until the installation is verified.",
+            }.get(state["error_code"], "Setup could not finish. Check your connection or free space, then try again.")
+            update("failed", message + " No matter records were changed.")
         finally:
             self.operation.release()
 
