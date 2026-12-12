@@ -43,6 +43,8 @@ def test_controlled_refresh_research_staleness_and_rollback(tmp_path, monkeypatc
     repo.mkdir()
     monkeypatch.chdir(repo)
     root = tmp_path / "fixture"
+    monkeypatch.setenv("MAINE_FAMILY_LAW_DATA_ROOT", str(root))
+    monkeypatch.setenv("MFL_AUTHORITY_DATA_ROOT", str(root))
     library = AuthorityLibraryService(data_root=root, repo_root=repo)
     product = AuthorityProductService(data_root=root)
     ingestor = OfficialAuthorityIngestor(fetcher=FictionalFetcher(), snapshot_base_dir=root / "official_authority_store")
@@ -75,14 +77,36 @@ def test_controlled_refresh_research_staleness_and_rollback(tmp_path, monkeypatc
     research = product.search(citation)
     assert research["status"] == "pass" and research["review_required"]
     assert research["build_id"] == first and research["retrieved_sources"]
+    from app.api.production import app
+    from fastapi.testclient import TestClient
+
+    # Use the synthetic checkout identity; retain the real external-root check.
+    from maine_family_law_llm import api
+    monkeypatch.setattr(api, "AuthorityLibraryService", lambda: library)
+    monkeypatch.setattr("app.api.routes.authority.AuthorityLibraryService", lambda: library)
+    monkeypatch.setattr("app.api.routes.sources.AuthorityLibraryService", lambda: library)
+    client = TestClient(app)
+    start = source["source_text"].index("BLUE")
+    params = {"build_id": first, "start_offset": start, "end_offset": start + 4}
+    preview = f"/inspect-source/{source_id}"
+    inventory = f"/api/authority/sources/{source_id}"
+    assert client.get(preview, params=params).json()["source_span_preview"] == "BLUE"
+    assert client.get(preview, params={"start_offset": start}).status_code == 422
+    detail = client.get(inventory + "/span", params=params)
+    assert detail.status_code == 200 and detail.json().get("preview") == "BLUE", detail.text[:200]
     second = stage("GOLD")
     assert second != first and product.status()["build_id"] == first
     assert library.activate_build(second)["previous_build_id"] == first
+    for endpoint in (preview, inventory, inventory + "/span"):
+        rejected = client.get(endpoint, params=params)
+        assert rejected.status_code == 409 and "GOLD" not in rejected.text
     stale = product.authority_gap_source(source_id, build_id=research["build_id"])
     assert stale["status"] == "blocked" and stale["blockers"] == ["authority_gap_build_changed"]
     assert "GOLD" in product.authority_gap_source(source_id, build_id=second)["source_span_preview"]
     assert library.activate_build(first, operation="rollback")["previous_build_id"] == second
     assert product.authority_gap_source(source_id, build_id=first) == source
+    assert client.get(preview, params=params).json()["source_span_preview"] == "BLUE"
+    client.close()
 
 
 def test_staged_data_and_immutable_metadata_are_verified(tmp_path):

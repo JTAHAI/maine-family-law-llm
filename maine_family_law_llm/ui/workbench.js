@@ -1936,6 +1936,7 @@
     let matterIntakeRecord = null;
     let lastHandoffSources = [];
     let sourcePreviewPinned = false;
+    let sourcePreviewRequest = 0;
     let sourcePreviewOwner = null;
     let sourcePreviewHideTimer = 0;
     let sourcePreviewShowTimer = 0;
@@ -3862,7 +3863,17 @@
       if (documentReviewLedgerStatus) { documentReviewLedgerStatus.className = 'badge warn'; documentReviewLedgerStatus.textContent = 'Not reviewed'; }
     }
 
+    let guidedDirty = false;
+    function leaveGuidedForm() {
+      return !guidedDirty || window.confirm('Discard unsaved form entries? Choose Cancel to return and save your working values.');
+    }
+    window.addEventListener('beforeunload', event => {
+      if (guidedDirty) { event.preventDefault(); event.returnValue = ''; }
+    });
+
     function newWorkspaceDraft(seed = {}) {
+      if (!leaveGuidedForm()) return;
+      document.dispatchEvent(new CustomEvent('guided-forms-document', {detail:''}));
       clearDocumentReviewInputs();
       documentWorkspaceState.active = null;
       documentWorkspaceState.seedSourceRefs = Array.isArray(seed.sourceRefs) ? seed.sourceRefs : [];
@@ -4289,7 +4300,12 @@
         const sourceButton = row.source_id ? `<button class="text-link" data-findings-form-source="${escapeHtml(row.source_id)}" type="button">Open exact official form source</button>` : '';
         return `<div class="findings-form-choice"><label><input data-findings-form-id="${escapeHtml(row.form_id || '')}" type="checkbox" ${current ? '' : 'disabled'}/><span><strong>${escapeHtml(row.form_id || 'Form')}</strong> ${escapeHtml(row.title || '')}<small>${escapeHtml(row.freshness_status || 'unknown')} · version ${escapeHtml(row.version_date || 'unknown')} · ${fields} detected field${fields === 1 ? '' : 's'}</small></span></label>${sourceButton}</div>`;
       }).join('') : '<div class="document-workspace-empty"><strong>No verified current forms are available.</strong><span>Configure and verify the external Maine authority generation before selecting forms.</span></div>';
-      findingsFormsCatalog.querySelectorAll('[data-findings-form-source]').forEach((button) => button.addEventListener('click', () => inspectSource(String(button.dataset.findingsFormSource || ''), {pin: true, owner: button})));
+      findingsFormsCatalog.querySelectorAll('[data-findings-form-source]').forEach((button) => button.addEventListener('click', () => {
+        const sourceId = String(button.dataset.findingsFormSource || '');
+        const row = rows.find(item => item.source_id === sourceId);
+        inspectSource(sourceId, {pin:true, owner:button,
+          source:{...row, source_id:sourceId, build_id:payload.authority?.build_id}});
+      }));
     }
 
     async function loadFindingsFormsStatus(documentId) {
@@ -4667,6 +4683,7 @@
 
     async function selectWorkspaceDocument(documentId) {
       if (!documentId) return;
+      if (guidedDirty && (documentWorkspaceState.active?.document_id === documentId || !leaveGuidedForm())) return;
       if (documentWorkspaceState.active?.document_id !== documentId) clearDocumentReviewInputs();
       const epoch = ++documentWorkspaceState.documentOpenEpoch;
       const owner = documentWorkspaceState.storageMatterId;
@@ -4766,7 +4783,8 @@
     function matterCommandCenterRecordIdsFromPayload(payload) {
       const snapshot = payload?.snapshot || {};
       const selected = Array.isArray(snapshot.selected_record_ids) ? snapshot.selected_record_ids : [];
-      if (selected.length) return selected.map((item) => String(item || '').trim()).filter(Boolean);
+      // Empty is the explicit all-discovered scope, not an enumeration of selected IDs.
+      if (Array.isArray(snapshot.selected_record_ids)) return selected.map((item) => String(item || '').trim()).filter(Boolean);
       return (Array.isArray(snapshot.included_records) ? snapshot.included_records : [])
         .map((row) => String(row?.evidence_id || row?.record_id || '').trim())
         .filter(Boolean);
@@ -5561,7 +5579,7 @@
           : 'Build at least two packets before comparing versions.';
       }
       if (matterCommandCenterBody) {
-        const includedMarkup = included.slice(0, 100).map((row) => `<article class="matter-command-center-record"><div><strong>${escapeHtml(row.evidence_id || row.record_id || 'record')}</strong><span class="badge">${escapeHtml(String(row.source_type || '').replaceAll('_', ' ')) || 'record'}</span></div><small>${escapeHtml(String(row.title || row.safe_filename || 'No title'))}</small><p>${escapeHtml(String(row.source_hash || row.text_sha256 || '').slice(0, 20))}${row.source_hash || row.text_sha256 ? '…' : ''}</p></article>`).join('');
+        const includedMarkup = included.slice(0, 100).map((row) => `<article class="matter-command-center-record"><div><strong>${escapeHtml(row.evidence_id || row.record_id || 'record')}</strong><span class="badge">${escapeHtml(String(row.source_type || '').replaceAll('_', ' ')) || 'record'}</span></div><small>${escapeHtml(String(row.title || row.safe_filename || 'No title'))}</small><p>${escapeHtml(String(row.source_hash || row.text_sha256 || '').slice(0, 20))}${row.source_hash || row.text_sha256 ? '…' : ''}</p><button type="button" class="secondary" data-command-center-inspect-record="${escapeHtml(row.evidence_id)}">Inspect source</button><button type="button" class="secondary" data-import-frozen-record="${escapeHtml(row.evidence_id)}">Open working draft</button></article>`).join('');
         const excludedMarkup = excluded.slice(0, 60).map((row) => `<li><strong>${escapeHtml(row.evidence_id || row.record_id || 'record')}</strong> — ${escapeHtml(String(row.reason || '').replaceAll('_', ' '))}</li>`).join('');
         const packetMarkup = packets.slice(0, 12).map((packet) => `<article class="matter-command-center-packet"><div><strong>${escapeHtml(packet.packet_id || '')}</strong><span class="badge ${packet.review_required ? 'warn' : 'good'}">${packet.review_required ? 'review required' : 'reviewed'}</span></div><small>Snapshot ${escapeHtml(packet.snapshot_id || '')} · ${escapeHtml(String(packet.variant || '').replaceAll('_', ' '))}</small><small>${escapeHtml(packet.generated_at || '')}</small><div data-packet-actions="${escapeHtml(packet.packet_id)}"></div></article>`).join('') || '<p class="muted">No packets have been built for this matter yet.</p>';
         const warningMarkup = staleReasons.length
@@ -5621,6 +5639,22 @@
             <h3>Packet history</h3>
             <div class="matter-command-center-record-list">${packetMarkup}</div>
           </section>`;
+        matterCommandCenterBody.querySelectorAll('[data-import-frozen-record]').forEach(button => {
+          button.disabled = Boolean(payload.stale_snapshot_detected);
+          button.addEventListener('click', async () => {
+            const id = button.dataset.importFrozenRecord;
+            const query = '?snapshot_id=' + encodeURIComponent(snapshot.snapshot_id);
+            button.disabled = true;
+            try {
+              const p = await fetchJson('/api/matters/' + encodeURIComponent(payload.matter_id) +
+                '/command-center/records/' + encodeURIComponent(id) + '/source' + query);
+              if (payload.matter_id !== matterCommandCenterMatterId()) return;
+              closeOverlay(matterCommandCenterOverlay);
+              await importRecordToWorkspace(p.source, 'Working copy · ' + id);
+            } catch (error) { matterCommandCenterStatus.textContent = error.message; }
+            finally { button.disabled = false; }
+          });
+        });
         matterCommandCenterBody.querySelectorAll('[data-packet-actions]').forEach(host => {
           const packet = packets.find(p => p.packet_id === host.dataset.packetActions);
           const url = '/api/evidence-packets/' + encodeURIComponent(packet.packet_id);
@@ -7169,13 +7203,15 @@
       const sourceType = String(meta.source_type || meta.source_class || 'source');
       const citation = item?.citation || meta.citation_hint || '';
       const snippet = item?.snippet || item?.text_excerpt || meta.text_excerpt || meta.description || '';
+      const sourceText = payload?.status === 'pass' ? String(payload.source_text || '') : '';
       const pageNumber = Number(meta.page_number || item?.page_number || 0);
       const fields = [
         ['Citation', citation || 'not provided'],
         ['Lane', lane.replaceAll('_', ' ')],
         ['Jurisdiction', meta.jurisdiction || (lane === 'private_record' ? 'private matter' : 'Maine')],
         ['Source type', sourceType.replaceAll('_', ' ')],
-        ['Version', meta.version_label || 'verify current source'],
+        ['Version', meta.version_label || meta.version_date || 'verify current source'],
+        ['Source build', payload?.build_id || meta.build_id || meta.authority_build_id || 'not provided'],
         ['Effective', meta.effective_date || 'verify'],
         ['Freshness status', meta.freshness_status || meta.currentness_status || 'verify current source'],
         ['Source ID', sourceIdentity(item) || 'source'],
@@ -7207,6 +7243,7 @@
         ${meta.authority_gap_build_id ? `<p class="status-warn"><strong>Review required.</strong> Coverage-build source: ${escapeHtml(meta.authority_gap_build_id)}. Hash verification is not a current-law or completeness determination.</p>` : ''}
         <dl class="source-preview-grid">${fields.map(([label, value]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(value)}</dd></div>`).join('')}</dl>
         ${spanMarkup}
+        ${sourceText && !hasExactSpan ? `<section class="source-preview-snippet"><strong>Source text${payload.text_truncated ? ' (excerpt)' : ''}</strong><p>${escapeHtml(sourceText)}</p></section>` : ''}
         <details class="source-preview-json"><summary>Technical details</summary><pre>${escapeHtml(JSON.stringify(technical, null, 2))}</pre></details>
         <section class="source-preview-snippet"><strong>${snippet ? 'Matched passage' : 'Preview'}</strong><p>${escapeHtml(snippet || 'No preview text was returned for this card.')}</p></section>
         ${meta.ocr_derived || String(meta.ocr_status || '').toLowerCase().includes('ocr') ? '<p class="status-warn"><strong>OCR note:</strong> local OCR-derived; verify against page image.</p>' : ''}
@@ -7248,6 +7285,7 @@
       const owner = sourcePreviewOwner;
       const wasPinned = sourcePreviewPinned;
       sourcePreviewPinned = false;
+      sourcePreviewRequest++;
       sourcePreviewOwner = null;
       sourcePreviewSuppressUntil = Date.now() + 500;
       if (wasPinned) closeOverlay(sourcePreviewFlyout);
@@ -7265,6 +7303,7 @@
       if (!sourcePreviewFlyout || !sourcePreviewBody || !sourcePreviewActions) return;
       // A queued hover/focus event must not replace an opened, fetched dialog.
       if (!pin && (sourcePreviewPinned || Date.now() < sourcePreviewSuppressUntil)) return;
+      sourcePreviewRequest++;
       window.clearTimeout(sourcePreviewHideTimer);
       const meta = item?.metadata || item || {};
       const title = item?.title || meta.title || sourceIdentity(item) || 'Source details';
@@ -7447,9 +7486,9 @@
       if (restoreShowMoreFocus) sourceCards.querySelector('[data-show-more-sources]')?.focus({preventScroll: true});
     }
 
-    async function inspectSource(sourceId, {pin = true, owner = null} = {}) {
+    async function inspectSource(sourceId, {pin = true, owner = null, source = null} = {}) {
       if (!sourceId) return;
-      const local = lastSources.find((item) => sourceIdentity(item) === sourceId) || {};
+      const local = source || lastSources.find((item) => sourceIdentity(item) === sourceId) || {source_id:sourceId};
       const binding = recordOpenBinding(local);
       if (binding) {
         await openRecordInspector(binding, Number(local?.metadata?.page_number || local?.page_number || 0), owner);
@@ -7457,22 +7496,32 @@
       }
       trackRecentWorkAuthority(sourceId);
       showSourcePreview(local, owner, {pin});
+      const request = sourcePreviewRequest;
+      const build = local.metadata?.authority_build_id || local.metadata?.build_id || local.authority_build_id || local.build_id;
       try {
-        const span = local?.metadata?.source_span || {};
+        const span = local?.metadata?.source_span || local.source_span || {};
         const spanQuery = Number.isInteger(span.start_offset) && Number.isInteger(span.end_offset)
           ? `?start_offset=${encodeURIComponent(span.start_offset)}&end_offset=${encodeURIComponent(span.end_offset)}`
           : '';
         const reviewedBuild = local?.metadata?.authority_gap_build_id;
         const endpoint = reviewedBuild
           ? `/api/authority/gaps/sources/${encodeURIComponent(sourceId)}?build_id=${encodeURIComponent(reviewedBuild)}`
-          : `/inspect-source/${encodeURIComponent(sourceId)}${spanQuery}`;
+          : `/inspect-source/${encodeURIComponent(sourceId)}${spanQuery}` +
+            (build ? (spanQuery ? '&' : '?') + 'build_id=' + encodeURIComponent(build) : '');
         const payload = await fetchJson(endpoint);
+        if (request !== sourcePreviewRequest) return;
         if (reviewedBuild && payload?.status !== 'pass') throw new Error('The reviewed authority build changed or its source is unavailable. Review the active corpus again.');
         if (!sourcePreviewFlyout?.hidden && sourceIdentity(local) === sourceId) {
           showSourcePreview(local, owner || sourcePreviewOwner, {pin: sourcePreviewPinned, payload});
         }
       } catch (err) {
+        if (request !== sourcePreviewRequest) return;
         if (sourcePreviewBody && !sourcePreviewFlyout?.hidden) {
+          if (build || local.metadata?.authority_gap_build_id) {
+            sourcePreviewBody.textContent = 'The selected source or version could not be verified. Refresh the catalog or repeat the search before using it.';
+            sourcePreviewActions?.replaceChildren();
+            return;
+          }
           sourcePreviewBody.insertAdjacentHTML('beforeend', `<p class="status-warn">Full local metadata was not available: ${escapeHtml(err.message)}</p>`);
         }
       }
@@ -8790,6 +8839,14 @@
     }
 
     function renderCorpusLibrary(payload) {
+      if (corpusLibraryPayload?.active_case_id && corpusLibraryPayload.active_case_id !== payload?.active_case_id) {
+        guidedDirty = false;
+        documentWorkspaceState.storageMatterId = '';
+        documentWorkspaceState.documentOpenEpoch++;
+        documentWorkspaceState.documents = [];
+        newWorkspaceDraft();
+        renderWorkspaceList();
+      }
       corpusLibraryPayload = payload || null;
       const cases = payload?.cases || [];
       const activeCaseId = payload?.active_case_id || '';
@@ -9122,6 +9179,10 @@
 
     async function activateSelectedCorpus() {
       const caseId = corpusSelect.value || '';
+      if (caseId && caseId !== corpusLibraryPayload?.active_case_id && !leaveGuidedForm()) {
+        corpusSelect.value = corpusLibraryPayload?.active_case_id || '';
+        return;
+      }
       if (!caseId) {
         corpusStatus.textContent = 'General Maine law workbench mode remains active. Choose a saved case corpus to switch the private record layer.';
         syncContextBar();
@@ -14649,7 +14710,7 @@ const localAiInstallPolls = new Map();
         } catch (e) { result.textContent = 'Saved sessions unavailable. Reopen the draft to retry.'; }
       }
       document.addEventListener('guided-forms-document', e => {
-        if (boundDoc === e.detail) return;
+        guidedDirty = false;
         generation++;
         boundDoc = e.detail;
         revision = 0;
@@ -14663,6 +14724,7 @@ const localAiInstallPolls = new Map();
       saved.onchange = () => { id.value = saved.value; };
       const markDirty = () => {
         if (!sessionId) return;
+        guidedDirty = true;
         download.disabled = true;
         result.textContent = 'Unsaved changes. Save working values before leaving this draft.';
       };
@@ -14670,6 +14732,7 @@ const localAiInstallPolls = new Map();
       findingsFormsFields?.addEventListener('input', markDirty);
       function bind(session, rebuild = false) {
         if (session.document_id !== docId()) throw new Error('Open the draft that belongs to this session.');
+        guidedDirty = false;
         boundDoc = docId();
         revision = session.revision || 0;
         sessionId = id.value = session.session_id;
@@ -14713,6 +14776,7 @@ const localAiInstallPolls = new Map();
         if (!doc || (boundDoc && boundDoc !== doc)) { result.textContent = 'Open a saved draft first.'; return; }
         const start = action === 'start', load = action === 'load', save = action === 'save';
         const requested = load ? id.value.trim() : sessionId;
+        if ((load || start) && !leaveGuidedForm()) return;
         if (!start && !requested) { result.textContent = 'Start or load a session for the open draft.'; return; }
         if (start && (!selected().length || !findingsFormsApproved?.checked)) {
           result.textContent = 'Select current forms and confirm the exact-revision review.'; return;
@@ -14722,6 +14786,8 @@ const localAiInstallPolls = new Map();
         }
         const base = '/api/forms/session' + (start ? '' : '/' + encodeURIComponent(requested));
         const dirtyValues = values();
+        const editing = [notes, ...findingsFormsFields.querySelectorAll('[data-findings-field]')];
+        editing.forEach(field => { field.readOnly = true; });
         busy = true;
         result.textContent = 'Checking the active draft and local session…';
         try {
@@ -14743,7 +14809,10 @@ const localAiInstallPolls = new Map();
         } catch (err) {
           if (stamp === generation) result.innerHTML = renderRecoverableError(err, {
             title:'Session not changed. Reload saved values or start a new review if the draft or catalog changed.'});
-        } finally { busy = false; }
+        } finally {
+          editing.forEach(field => { field.readOnly = false; });
+          busy = false;
+        }
       }
       for (const action of ['start','load','save','validate','generate','receipt']) {
         section.querySelector('#guided-form-session-' + action).addEventListener('click', () => act(action));
@@ -14754,7 +14823,36 @@ const localAiInstallPolls = new Map();
         catch (err) { result.innerHTML = renderRecoverableError(err, {title:'Working copy changed. Reopen and validate the saved session.'}); }
       };
       section.querySelector('#guided-form-header-preview').addEventListener('click',async()=>{if(!sessionId){headerResult.textContent='Start or load an encrypted local guided-form session first.';return;}if(!recordIds().length){headerResult.textContent='Enter one or more local record IDs from this active matter.';return;}try{headerResult.textContent='Reading only selected local record text for explicit header labels…';const p=await fetchJson('/api/forms/session/'+encodeURIComponent(sessionId)+'/header-suggestions/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({selected_record_ids:recordIds()})});renderHeaderSuggestions(p);}catch(e){headerResult.innerHTML=renderRecoverableError(e,{title:'Header suggestions could not be prepared'});}});
-      headerApply.addEventListener('click',async()=>{const accepted=[...section.querySelectorAll('[data-guided-header-suggestion]:checked')].map((input)=>String(input.value||''));if(!sessionId||!accepted.length){headerResult.textContent='Select at least one exact-source candidate to copy.';return;}if(!confirmed?.checked){headerResult.textContent='Confirm the local review boundary before copying candidates.';return;}try{headerResult.textContent='Copying only selected candidates into empty working-copy fields…';const p=await fetchJson('/api/forms/session/'+encodeURIComponent(sessionId)+'/header-suggestions/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({selected_record_ids:recordIds(),accepted_suggestion_ids:accepted,confirmed:true})});if(p.session?.session_id!==sessionId||docId()!==boundDoc)return;bind(p.session);headerApply.disabled=true;headerResult.innerHTML='<strong>Selected candidates copied to empty working-copy fields.</strong><p>Review required remains. '+escapeHtml(String((p?.applied||[]).length))+' field(s) changed; '+escapeHtml(String((p?.preserved_existing_values||[]).length))+' existing field(s) were preserved.</p><p>Use Save working values only after you review the visible values and exact sources.</p>';}catch(e){headerResult.innerHTML=renderRecoverableError(e,{title:'Header candidates could not be copied'});}});
+      headerApply.addEventListener('click', async () => {
+        if (busy) return;
+        const accepted = [...section.querySelectorAll('[data-guided-header-suggestion]:checked')].map(input => input.value);
+        if (!sessionId || !accepted.length || !confirmed.checked) {
+          headerResult.textContent = 'Choose candidates and confirm the local review boundary first.';
+          return;
+        }
+        const stamp = generation;
+        const editing = [notes, ...findingsFormsFields.querySelectorAll('[data-findings-field]')];
+        editing.forEach(field => { field.readOnly = true; });
+        busy = true;
+        try {
+          headerResult.textContent = 'Copying checked candidates to empty fields…';
+          const p = await fetchJson('/api/forms/session/' + encodeURIComponent(sessionId) + '/header-suggestions/apply', {
+            method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
+              selected_record_ids:recordIds(), accepted_suggestion_ids:accepted, expected_revision:revision,
+              form_values:values(), reviewer_notes:notes.value, confirmed:true
+            })
+          });
+          if (stamp !== generation || p.session?.session_id !== sessionId || docId() !== boundDoc) return;
+          bind(p.session);
+          headerApply.disabled = true;
+          headerResult.textContent = (p.applied || []).length + ' field(s) copied to the encrypted working session. Existing values were preserved. Review required.';
+        } catch (error) {
+          if (stamp === generation) headerResult.innerHTML = renderRecoverableError(error, {title:'Header candidates could not be copied'});
+        } finally {
+          editing.forEach(field => { field.readOnly = false; });
+          busy = false;
+        }
+      });
     }());
     (function installArgumentCounterargumentMatrixControl() {
       const host=documentWorkspaceMeta?.parentElement;if(!host||document.getElementById('argument-matrix-create'))return;

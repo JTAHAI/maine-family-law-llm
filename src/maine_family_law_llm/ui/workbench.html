@@ -543,6 +543,8 @@ contact schedule"></textarea></label>
     <button class="is-active" data-document-stage="compose" type="button"><span>01</span>Compose</button>
     <button data-document-stage="revision" type="button"><span>02</span>Revision</button>
     <button data-document-stage="filing" type="button"><span>03</span>Filing review</button>
+    <button data-document-stage="findings" type="button"><span>04</span>Guided forms</button>
+    <button data-document-stage="word" type="button"><span>05</span>Word review</button>
   </nav>
   <div class="document-workspace-layout">
     <aside class="document-workspace-library">
@@ -598,7 +600,7 @@ contact schedule"></textarea></label>
         <button class="primary-action" disabled id="document-review-commit" type="button">Record immutable review decision</button>
         <div class="document-review-history" id="document-review-history">No review decisions recorded.</div>
       </section>
-      <section class="document-review-card document-findings-forms-card" data-document-stage-target="findings" hidden tabindex="-1">
+      <section class="document-review-card document-findings-forms-card" data-document-stage-target="findings" tabindex="-1">
         <div class="document-review-heading"><div><span>Maine findings &amp; forms</span><strong>Rule 52 matrix and current-form working copy</strong></div><span class="badge warn" id="findings-forms-status-badge">Not checked</span></div>
         <p>Review this exact revision for best-interest findings, contact restrictions, PFA overlap, third-party delegation, and current official form requirements.</p>
         <label>Posture<select id="findings-forms-posture"><option value="final_order">Final or proposed order</option><option value="post_judgment">Post-judgment</option><option value="initial_complaint">Initial complaint</option><option value="temporary_order">Temporary order</option><option value="remand">Remand</option></select></label>
@@ -641,7 +643,7 @@ contact schedule"></textarea></label>
         <div class="authority-impact-artifacts" id="authority-impact-artifacts"></div>
       </section>
       <section class="document-review-card"><div class="document-review-heading"><div><span>Revision history</span><strong>Append-only local record</strong></div></div><div class="document-workspace-history" id="document-workspace-history">No document selected.</div></section>
-      <section class="document-review-card document-word-tools" data-document-stage-target="word" hidden tabindex="-1">
+      <section class="document-review-card document-word-tools" data-document-stage-target="word" tabindex="-1">
         <div class="document-review-heading"><div><span>Tracked Word editing</span><strong>New copy with Word revisions</strong></div><span class="badge" id="document-workspace-docx-status">Checking engine…</span></div>
         <p>Available for imported DOCX records. Paragraph hashes prevent editing the wrong passage.</p>
         <button class="secondary" disabled id="document-workspace-docx-load" type="button">Load Word paragraphs</button>

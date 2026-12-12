@@ -1245,6 +1245,9 @@ class FormsHeaderSuggestionPreviewRequest(BaseModel):
 
 
 class FormsHeaderSuggestionApplyRequest(FormsHeaderSuggestionPreviewRequest):
+    reviewer_notes: str | None = Field(default=None, max_length=2000)
+    expected_revision: int | None = Field(default=None, ge=0)
+    form_values: dict[str, dict[str, str]] = Field(default_factory=dict)
     accepted_suggestion_ids: list[str] = Field(default_factory=list)
     confirmed: StrictBool = False
 
@@ -5115,25 +5118,30 @@ if FastAPI is not None:
         except (ValueError, OSError):
             return _authority_unavailable(sources=[], total=0)
 
+    from app.api.security import checked_authority_source as _checked_authority_source
+
     @app.get("/api/authority/sources/{source_id}")
-    def local_authority_source(source_id: str) -> dict[str, Any]:
+    def local_authority_source(source_id: str, build_id: str | None = None) -> dict[str, Any]:
         try:
-            return AuthorityLibraryService().get_source(source_id)
+            payload = AuthorityLibraryService().get_source(source_id)
         except (ValueError, OSError):
-            return _authority_unavailable()
+            payload = _authority_unavailable()
+        return _checked_authority_source(payload, build_id)
 
     @app.get("/api/authority/sources/{source_id}/span")
     def local_authority_source_span(
         source_id: str,
         start_offset: int | None = None,
         end_offset: int | None = None,
+        build_id: str | None = None,
     ) -> dict[str, Any]:
         try:
-            return AuthorityLibraryService().get_source_span(
+            payload = AuthorityLibraryService().get_source_span(
                 source_id, start_offset=start_offset, end_offset=end_offset
             )
         except (ValueError, OSError):
-            return _authority_unavailable()
+            payload = _authority_unavailable()
+        return _checked_authority_source(payload, build_id)
 
     @app.get("/api/authority/update-report/{build_id}")
     def local_authority_update_report(build_id: str) -> dict[str, Any]:
@@ -5625,6 +5633,7 @@ if FastAPI is not None:
             "status": "ok",
             "case_label": describe_case_root(case_root)["label"],
             "records": len(records),
+            "exact_duplicate_records": sum(bool(row.get("duplicate_of")) and not row.get("parent_evidence_id") for row in records),
             "parser_statuses": parser_statuses,
             "source_types": source_types,
             "ocr_candidates": ocr_candidates,
@@ -9456,7 +9465,7 @@ if FastAPI is not None:
                 "source": {
                     "record_id": record_id,
                     "source_hash": source_hash,
-                    "exact_source_span": row.get("text", "") if linked else item.get("exact_source_span", ""),
+                    "exact_source_span": (row.get("text_content") or row.get("text") or "") if linked else item.get("exact_source_span", ""),
                     "source_block": item.get("linked_source_block" if linked else "source_block") or {},
                     "source_token": _record_open_token(case_root, record_id, locator),
                 },
@@ -11568,9 +11577,7 @@ if FastAPI is not None:
 
     @app.get("/api/forms/session")
     def forms_session_list(document_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(404, "active_matter_unavailable")
+        case_root = _bound_working_root()
         try:
             return {"sessions": _guided_form_session_store(case_root).summaries(document_id),
                     "review_required": True, "filing_ready": False}
@@ -11594,10 +11601,10 @@ if FastAPI is not None:
 
     @app.post("/api/forms/session")
     def forms_session_create(payload: FormsSessionCreateRequest) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         forms, authority = _active_authority_forms()
+        if not forms or authority.get("status") != "pass":
+            raise HTTPException(409, "active_authority_form_catalog_unavailable_or_unverified")
         store = MaineFindingsFormsStore(case_root)
         if not _normalized_ids(payload.selected_form_ids):
             raise HTTPException(409, "required_form_selection_not_confirmed")
@@ -11651,17 +11658,13 @@ if FastAPI is not None:
 
     @app.get("/api/forms/session/{session_id}")
     def forms_session_get(session_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         return {"status": "pass", "session": session, "review_required": True, "filing_ready": False}
 
     @app.patch("/api/forms/session/{session_id}")
     def forms_session_patch(session_id: str, payload: FormsSessionPatchRequest) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         if not payload.approved:
             raise HTTPException(409, "explicit_confirmation_required")
@@ -11682,9 +11685,7 @@ if FastAPI is not None:
     def forms_session_header_suggestions_preview(
         session_id: str, payload: FormsHeaderSuggestionPreviewRequest
     ) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         report, _fields_by_form = _session_header_suggestions(
             case_root, session, payload.selected_record_ids
@@ -11695,12 +11696,13 @@ if FastAPI is not None:
     def forms_session_header_suggestions_apply(
         session_id: str, payload: FormsHeaderSuggestionApplyRequest
     ) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         if payload.confirmed is not True:
             raise HTTPException(status_code=409, detail="explicit_confirmation_required")
         session = _session_payload(case_root, session_id)
+        _merge_session_fields(session, payload)
+        if payload.reviewer_notes is not None:
+            session["reviewer_notes"] = payload.reviewer_notes
         report, fields_by_form = _session_header_suggestions(
             case_root, session, payload.selected_record_ids
         )
@@ -11777,9 +11779,7 @@ if FastAPI is not None:
 
     @app.get("/api/forms/session/{session_id}/header-suggestions/{suggestion_id}/source")
     def forms_session_header_suggestion_source(session_id: str, suggestion_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         receipt = next(
             (
@@ -11819,9 +11819,7 @@ if FastAPI is not None:
         return result
 
     def _guided_action(session_id, payload, *, generate):
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(404, "active_matter_unavailable")
+        case_root = _bound_working_root()
         if not payload.confirmed:
             raise HTTPException(409, "explicit_confirmation_required")
         session = _session_payload(case_root, session_id)
@@ -11869,9 +11867,7 @@ if FastAPI is not None:
 
     @app.get("/api/forms/session/{session_id}/working-copy")
     def forms_working_copy(session_id: str, revision: int | None = None) -> Response:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(404, "active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         if revision is not None and revision != session.get("revision"):
             raise HTTPException(409, "forms_session_revision_conflict")
@@ -11881,9 +11877,7 @@ if FastAPI is not None:
 
     @app.get("/api/forms/session/{session_id}/receipt")
     def forms_session_receipt(session_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         completion_id = str(session.get("completion_id") or "")
         if not completion_id:
@@ -12707,6 +12701,9 @@ if FastAPI is not None:
                 for path in paths.exports.glob(f"*-{artifact_id}.docx")
                 if path.is_file() and not path.is_symlink()
             ]
+            current = get_workspace_document(case_root, binding["document_id"])
+            if current["current_revision_id"] != binding["revision_id"]:
+                raise HTTPException(409, "tracked_docx_revision_changed")
             if len(candidates) != 1:
                 raise DocumentWorkspaceError(
                     "artifact_not_found", "The artifact was not found.", status_code=404
@@ -15530,10 +15527,15 @@ if FastAPI is not None:
         source_id: str,
         start_offset: int | None = None,
         end_offset: int | None = None,
+        build_id: str | None = None,
     ) -> dict[str, Any]:
-        source_id = str(source_id or "").strip()[:240]
-        if not source_id:
+        source_id = str(source_id or "").strip()
+        if not source_id or len(source_id) > 240:
             raise HTTPException(status_code=400, detail="source_id_required")
+        if (start_offset is None) != (end_offset is None) or (
+            start_offset is not None and (start_offset < 0 or end_offset <= start_offset)
+        ):
+            raise HTTPException(422, "source_span_offsets_invalid")
         try:
             product = AuthorityProductService()
             if start_offset is not None and end_offset is not None:
@@ -15544,10 +15546,12 @@ if FastAPI is not None:
                 )
             else:
                 payload = product.get_source(source_id)
-            if payload.get("status") == "pass":
-                return payload
-        except Exception:
-            pass
+        except (ValueError, OSError):
+            payload = _authority_unavailable()
+        if payload.get("status") == "pass" or build_id is not None:
+            return _checked_authority_source(payload, build_id)
+        if start_offset is not None:
+            raise HTTPException(404, "admitted_source_span_unavailable")
         if official_authority_required():
             # Source IDs in the authority lane cannot resolve through a seed
             # manifest or a same-named private record after admission fails.

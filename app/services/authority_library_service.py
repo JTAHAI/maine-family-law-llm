@@ -764,7 +764,7 @@ class AuthorityLibraryService:
                 "blockers": sorted(set(["active_authority_build_unverified", *list(admission.blockers or [])])),
                 "review_required": True,
             }
-        row = self._find_source_row(root, source_id)
+        row = self._find_source_row(root, source_id, build_id=admission.build_id)
         if row is None:
             return {"status": "not_found", "source_id": source_id, "review_required": True}
         present = self._present_source_row(row, root)
@@ -772,7 +772,7 @@ class AuthorityLibraryService:
         return {
             "status": "pass",
             "source_id": source_id,
-            "build_id": self._active_build_id(root),
+            "build_id": admission.build_id,
             "source_card": present,
             "source_text": source_text or None,
             "source_span": row.get("source_span") or {},
@@ -793,18 +793,24 @@ class AuthorityLibraryService:
                 "blockers": sorted(set(["active_authority_build_unverified", *list(admission.blockers or [])])),
                 "review_required": True,
             }
-        row = self._find_source_row(root, source_id)
+        row = self._find_source_row(root, source_id, build_id=admission.build_id)
         if row is None:
             return {"status": "not_found", "review_required": True}
         text = str(row.get("text") or row.get("body") or row.get("instructions") or "")
         span = row.get("source_span") if isinstance(row.get("source_span"), dict) else {}
         start = int(start_offset if start_offset is not None else span.get("start_offset", 0) or 0)
         end = int(end_offset if end_offset is not None else span.get("end_offset", min(len(text), start + 400)) or min(len(text), start + 400))
+        if (start_offset is None) != (end_offset is None) or (
+            start_offset is not None and not 0 <= start < end <= len(text)
+        ):
+            return {"status": "blocked", "build_id": admission.build_id,
+                    "blockers": ["source_span_offsets_invalid"], "review_required": True}
         start = max(0, min(start, len(text)))
         end = max(start, min(end, len(text)))
         return {
             "status": "pass",
-            "source_id": row.get("source_id"),
+            "build_id": admission.build_id,
+            "source_id": source_id,
             "source_span": {"start_offset": start, "end_offset": end},
             "preview": text[start:end],
             "source_text": text[:12_000],
@@ -1189,8 +1195,12 @@ class AuthorityLibraryService:
                 cards.append(row)
         return cards
 
-    def _find_source_row(self, root: Path, source_id: str) -> dict[str, Any] | None:
-        for row in self._source_rows(root):
+    def _find_source_row(self, root: Path, source_id: str, *, build_id: str) -> dict[str, Any] | None:
+        product = AuthorityProductService(data_root=root)
+        active = product._active_product(verify_all=True)
+        if active.build_id != build_id:
+            raise ValueError("authority_source_changed_or_unavailable")
+        for row in product._iter_active_parsed_rows(active):
             if source_id in {
                 str(row.get("source_id") or ""),
                 str(row.get("record_id") or ""),

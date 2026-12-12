@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field, StrictBool
 
-from app.api.security import require_authority_operator, review_response, strict_json_bool
+from app.api.security import checked_authority_source, require_authority_operator, review_response, strict_json_bool
 from app.services import AuthorityLibraryService, AuthorityProductService
 
 router = APIRouter(tags=["authority"])
@@ -57,14 +57,16 @@ def authority_sources(
 
 
 @router.get("/authority/sources/{source_id}", summary="Fetch one source record and source card")
-def authority_source(source_id: str):
-    payload = AuthorityLibraryService().get_source(source_id)
+def authority_source(source_id: str, build_id: str | None = None):
+    payload = checked_authority_source(AuthorityLibraryService().get_source(source_id), build_id)
     return review_response("GET /api/authority/sources/{source_id}", "authority_source_detail", payload)
 
 
 @router.get("/authority/sources/{source_id}/span", summary="Inspect an exact source span")
-def authority_source_span(source_id: str, start_offset: int | None = None, end_offset: int | None = None):
+def authority_source_span(source_id: str, start_offset: int | None = None, end_offset: int | None = None,
+                          build_id: str | None = None):
     payload = AuthorityLibraryService().get_source_span(source_id, start_offset=start_offset, end_offset=end_offset)
+    checked_authority_source(payload, build_id)
     return review_response("GET /api/authority/sources/{source_id}/span", "authority_source_span", payload)
 
 

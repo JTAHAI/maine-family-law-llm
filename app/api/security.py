@@ -412,6 +412,14 @@ def rbac_envelope(
     }
 
 
+def checked_authority_source(payload: dict, build_id: str | None) -> dict:
+    if build_id is not None and (
+        not build_id or payload.get("status") != "pass" or payload.get("build_id") != build_id
+    ):
+        raise HTTPException(409, "authority_source_changed_or_unavailable")
+    return payload
+
+
 def review_response(endpoint: str, action: str, payload: dict) -> dict:
     """Attach non-overridable safety fields to deterministic endpoint responses."""
 
