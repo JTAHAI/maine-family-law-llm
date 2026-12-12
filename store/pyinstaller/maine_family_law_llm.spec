@@ -15,6 +15,12 @@ FEATURE_TIER = os.environ.get("MFL_STORE_FEATURE_TIER", "essential").strip().low
 if FEATURE_TIER not in {"essential", "full"}:
     raise ValueError(f"unsupported MFL_STORE_FEATURE_TIER: {FEATURE_TIER}")
 FULL_DOCUMENT_INTELLIGENCE = FEATURE_TIER == "full"
+if FULL_DOCUMENT_INTELLIGENCE:
+    required = ("docling", "docling_parse", "docling_ibm_models", "rapidocr",
+                "presidio_analyzer", "spacy", "en_core_web_lg", "ocrmypdf", "pikepdf")
+    missing = [name for name in required if importlib.util.find_spec(name) is None]
+    if missing:
+        raise ValueError("Missing full-tier offline dependencies: " + ", ".join(missing))
 if not FULL_DOCUMENT_INTELLIGENCE and any(
     importlib.util.find_spec(module) is not None for module in ("torch", "dateutil", "docling")
 ):

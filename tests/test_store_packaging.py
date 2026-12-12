@@ -682,6 +682,8 @@ def test_store_runtime_prefetches_real_docling_artifacts() -> None:
     assert "docling-project--docling-layout-heron" in script
     assert "docling-project--docling-models" in script
     assert "with_code_formula=False" in script
+    assert "_bundled_docling_artifacts_available" in script
+    assert 'Join-Path $doclingModelsSourceRoot "*"' not in script
 
 
 def test_whisper_provisioning_uses_host_independent_hash_verification() -> None:

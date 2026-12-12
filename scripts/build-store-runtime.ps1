@@ -300,7 +300,28 @@ if ($FeatureTier -eq "full") {
   }
   $doclingModelsRuntimeRoot = Join-Path $runtimeRoot "store\docling\models"
   New-Item -ItemType Directory -Force -Path $doclingModelsRuntimeRoot | Out-Null
-  Copy-Item -Path (Join-Path $doclingModelsSourceRoot "*") -Destination $doclingModelsRuntimeRoot -Recurse -Force
+  # Never ship the download cache, sibling models, or links outside the model root.
+  function Copy-DoclingTree([string]$Source, [string]$Target) {
+    if ((Get-Item -Force -LiteralPath $Source).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      throw "Docling model links are not permitted."
+    }
+    New-Item -ItemType Directory -Force -Path $Target | Out-Null
+    foreach ($item in Get-ChildItem -Force -LiteralPath $Source) {
+      if ($item.Name.StartsWith(".")) { continue }
+      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Docling model links are not permitted." }
+      $dest = Join-Path $Target $item.Name
+      if ($item.PSIsContainer) { Copy-DoclingTree $item.FullName $dest }
+      else { Copy-Item -LiteralPath $item.FullName -Destination $dest }
+    }
+  }
+  if ((Get-Item -Force -LiteralPath $doclingModelsSourceRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw "Docling model root cannot be a link."
+  }
+  foreach ($requiredModel in $requiredDoclingModels) {
+    Copy-DoclingTree $requiredModel (Join-Path $doclingModelsRuntimeRoot (Split-Path $requiredModel -Leaf))
+  }
+  & $venvPython -B -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from legal.document_intelligence.service import _bundled_docling_artifacts_available; sys.exit(0 if _bundled_docling_artifacts_available(Path(sys.argv[2])) else 1)" $RepoRoot $doclingModelsRuntimeRoot
+  if ($LASTEXITCODE -ne 0) { throw "Incomplete packaged Docling assets. Full offline tier cannot be sealed." }
 }
 
 $runtimeExe = Join-Path $runtimeRoot "MaineFamilyLawLLM.exe"
