@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+
 import hashlib
 import io
 import json
@@ -21,6 +22,19 @@ from legal.document_intelligence.service import (
 )
 from maine_family_law_llm import api
 from maine_family_law_llm.local_workbench_ui import read_workbench_asset, render_local_workbench_html
+
+
+def test_docling_multispan_uses_page_ranges_or_refuses_ambiguous_mapping():
+    from legal.document_intelligence.worker import _text_spans
+
+    text = "First. Second."
+    prov = [{"page_no": 1, "charspan": [0, 6]}, {"page_no": 2, "charspan": [7, 14]}]
+    spans = _text_spans(text, prov)
+    assert [(text[a:b], p["page_no"]) for a, b, p in spans] == [("First.", 1), ("Second.", 2)]
+    for invalid in (None, [4, 14], [9, 14], [7, 999], ["7", 14]):
+        prov[1]["charspan"] = invalid
+        with pytest.raises(ValueError, match="provenance"):
+            _text_spans(text, prov)
 
 
 def _pdf_bytes() -> bytes:

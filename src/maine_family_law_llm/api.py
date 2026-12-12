@@ -2722,7 +2722,6 @@ if FastAPI is not None:
         # still hardened by `ask`.
         streaming_answer_request = request.url.path == "/ask/stream"
         if request.method.upper() not in {"GET", "HEAD", "OPTIONS"} and not streaming_answer_request:
-            original_receive = request._receive  # type: ignore[attr-defined]
             try:
                 body = await _read_limited_request_body(request, max_bytes=DEFAULT_MAX_BODY_BYTES)
             except ClientDisconnect:
@@ -2745,21 +2744,9 @@ if FastAPI is not None:
                     },
                     headers={"X-Request-ID": request_id, "Cache-Control": "no-store"},
                 )
+            # Starlette's BaseHTTPMiddleware delivers this cached body once.
+            # A second replay on _receive breaks disconnect-aware workers.
             request._body = body  # type: ignore[attr-defined]
-            delivered = False
-
-            async def _receive():  # type: ignore[no-untyped-def]
-                nonlocal delivered
-                if delivered:
-                    # The request body was already replayed to FastAPI.  Delegate
-                    # later calls to the original ASGI receive channel so a
-                    # StreamingResponse can wait for a real disconnect instead
-                    # of receiving an invalid second http.request message.
-                    return await original_receive()
-                delivered = True
-                return {"type": "http.request", "body": body, "more_body": False}
-
-            request._receive = _receive  # type: ignore[attr-defined]
         scope = None
         if _working_paths.match(request.url.path):
             try:
@@ -8082,23 +8069,34 @@ if FastAPI is not None:
         }
 
     @app.post("/api/records/{record_id}/privacy-scan")
-    def record_document_privacy_scan(
-        record_id: str, payload: DocumentIntelligencePrivacyScanRequest
+    async def record_document_privacy_scan(
+        record_id: str, payload: DocumentIntelligencePrivacyScanRequest, request: Request
     ) -> dict[str, Any]:
+        import asyncio
+
         if payload.approved is not True:
             raise HTTPException(status_code=409, detail="document_intelligence_consent_required")
         case_root, _rows, row = _resolve_record_rows(record_id)
         resolved = _record_capability_for_row(case_root, row)
+        cancel = threading.Event()
+        task = asyncio.create_task(asyncio.to_thread(
+            analyze_document, case_root=case_root,
+            source_path=Path(resolved["path"]), source_hash=str(resolved["source_hash"]),
+            run_docling=False, run_presidio=bool(payload.run_presidio), cancel=cancel,
+        ))
         try:
-            analysis = analyze_document(
-                case_root=case_root,
-                source_path=Path(resolved["path"]),
-                source_hash=str(resolved["source_hash"]),
-                run_docling=False,
-                run_presidio=bool(payload.run_presidio),
-            )
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.2)
+                if await request.is_disconnected() or active_case_root() != case_root:
+                    cancel.set()
+                    break
+            analysis = await task
+            if cancel.is_set() or active_case_root() != case_root:
+                raise HTTPException(status_code=409, detail="privacy_scan_cancelled")
         except DocumentIntelligenceError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.code) from None
+        finally:
+            cancel.set()
         return {
             "schema_version": "record_privacy_scan_response_v1",
             "record_id": str(row.get("evidence_id") or ""),

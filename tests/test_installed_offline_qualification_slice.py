@@ -170,7 +170,7 @@ def test_frozen_document_worker_uses_internal_store_command(monkeypatch, tmp_pat
 
     monkeypatch.setattr(service.sys, "frozen", True, raising=False)
     monkeypatch.setattr(service.sys, "executable", "MaineFamilyLawLLM.exe")
-    monkeypatch.setattr(service.subprocess, "run", fake_run)
+    monkeypatch.setattr(service.ParserSandbox, "run", staticmethod(fake_run))
 
     result = service._run_worker("presidio", source, timeout=10)
 
@@ -195,6 +195,12 @@ def test_frozen_document_engines_resolve_beside_executable(monkeypatch, tmp_path
 
     assert service._bundle_root() == runtime_root
     assert service._bundled_tesseract_root() == runtime_root / "store" / "tesseract"
+    monkeypatch.setenv("MFL_DOCLING_ARTIFACTS_PATH", str(tmp_path / "developer-cache"))
+    path = runtime_root / "store/docling/models"
+    assert service._bundled_docling_artifacts_path() == path
+    for folder in service.DOCLING_REQUIRED_MODEL_DIRS:
+        (path / folder).mkdir(parents=True)
+    assert not service._bundled_docling_artifacts_available(path)
 
 
 def test_presidio_worker_disables_public_suffix_network_refresh() -> None:

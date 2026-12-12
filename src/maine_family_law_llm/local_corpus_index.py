@@ -826,25 +826,40 @@ def local_ocr_engine_status() -> dict[str, Any]:
     """Describe local OCR dependencies without making a network request."""
 
     frozen = getattr(sys, "frozen", False)
-    tesseract = os.environ.get("MFL_LOCAL_TESSERACT", "").strip() or _first_existing_executable(_bundled_tesseract_candidates())
+    tesseract = ("" if frozen else os.environ.get("MFL_LOCAL_TESSERACT", "").strip()) or _first_existing_executable(_bundled_tesseract_candidates())
     if not frozen and not tesseract:
         tesseract = shutil.which("tesseract") or _first_existing_executable(_windows_tesseract_candidates())
-    pdftoppm = os.environ.get("MFL_LOCAL_PDFTOPPM", "").strip() or ("" if frozen else shutil.which("pdftoppm")) or ""
-    mutool = os.environ.get("MFL_LOCAL_MUTOOL", "").strip() or ("" if frozen else shutil.which("mutool")) or ""
+    pdftoppm = "" if frozen else os.environ.get("MFL_LOCAL_PDFTOPPM", "").strip() or shutil.which("pdftoppm") or ""
+    mutool = "" if frozen else os.environ.get("MFL_LOCAL_MUTOOL", "").strip() or shutil.which("mutool") or ""
     pdfium = _pdfium_available()
     version = ""
+    blocker = "tesseract_missing"
     if tesseract:
+        probe_env = os.environ.copy()
+        data = Path(tesseract).parent / "tessdata"
+        if frozen or data.is_dir():
+            probe_env["TESSDATA_PREFIX"] = str(data)
         try:
-            completed = subprocess.run(
-                [tesseract, "--version"],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15,
-            )
-            version = (completed.stdout or completed.stderr).splitlines()[0].strip()
-        except Exception:
-            version = "installed; version unavailable"
+            def probe(option):
+                result = subprocess.run(
+                    [tesseract, option], capture_output=True, text=True, check=True, timeout=15,
+                    env=probe_env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                return "" if result.returncode else (result.stdout or result.stderr or "").strip()
+
+            version = probe("--version").partition("\n")[0].strip()
+            if not version.lower().startswith("tesseract "):
+                blocker = "tesseract_invalid_version"
+            elif "eng" not in probe("--list-langs").splitlines():
+                blocker = "tesseract_english_unavailable"
+            else:
+                blocker = ""
+        except subprocess.TimeoutExpired:
+            blocker = "tesseract_probe_timeout"
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            blocker = "tesseract_probe_failed"
+        if blocker:
+            tesseract = version = ""
     if pdftoppm:
         renderer = pdftoppm
         renderer_kind = "pdftoppm"
@@ -859,6 +874,7 @@ def local_ocr_engine_status() -> dict[str, Any]:
         renderer_kind = ""
     return {
         "available": bool(tesseract),
+        "blocker": blocker,
         "tesseract": tesseract,
         "tesseract_version": version,
         "pdf_renderer": renderer,

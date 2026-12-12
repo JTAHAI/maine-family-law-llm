@@ -1951,6 +1951,9 @@
     let documentIntelligenceRecordId = '';
     let documentIntelligenceRuntime = null;
     let documentIntelligenceBusy = false;
+    let privacyScanController = null;
+    const cancelPrivacyScan = document.getElementById('privacy-scan-cancel');
+    cancelPrivacyScan?.addEventListener('click', () => privacyScanController?.abort());
     let lastDocumentIntelligenceReport = null;
     let evidenceWorkProductOwner = null;
     let evidenceWorkProductBusy = false;
@@ -7134,6 +7137,7 @@
     }
 
     function closeRecordInspector() {
+      privacyScanController?.abort();
       releaseRecordInspectorPreview();
       if (!recordInspector || recordInspector.hidden) return;
       closeOverlay(recordInspector);
@@ -7528,6 +7532,7 @@
     }
 
     function closeDocumentIntelligence() {
+      privacyScanController?.abort();
       if (!documentIntelligenceModal) return;
       closeOverlay(documentIntelligenceModal);
       documentIntelligenceModal.setAttribute('aria-hidden', 'true');
@@ -7803,18 +7808,33 @@
       if (!recordId || documentIntelligenceBusy) return;
       documentIntelligenceBusy = true;
       updateDocumentIntelligenceButtons();
+      const scan = privacyScanController = new AbortController();
+      const token = recordInspectorState.token;
+      if (cancelPrivacyScan) cancelPrivacyScan.hidden = false;
       if (documentIntelligenceStatus) documentIntelligenceStatus.textContent = 'Scanning privacy candidates…';
       try {
         const payload = await fetchJson(`/api/records/${encodeURIComponent(recordId)}/privacy-scan`, {
+          signal: scan.signal,
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
           body: JSON.stringify({source_token: recordInspectorState.token, approved: true, run_presidio: Boolean(documentIntelligenceUsePresidio?.checked)}),
         });
+        if (scan.signal.aborted || token !== recordInspectorState?.token) return;
         renderDocumentIntelligenceReport({...(lastDocumentIntelligenceReport || {}), ...payload});
-        if (documentIntelligenceStatus) documentIntelligenceStatus.textContent = 'Privacy scan complete.';
+        const detector = payload.privacy_review?.presidio_status;
+        if (documentIntelligenceStatus) documentIntelligenceStatus.textContent =
+          detector === 'pass' ? 'Privacy candidates from both checks. Review required.' :
+          `Basic check only. Presidio: ${String(detector || 'not run').replaceAll('_', ' ')}. Review required.`;
       } catch (err) {
+        if (token !== recordInspectorState?.token) return;
+        if (scan.signal.aborted) {
+          if (documentIntelligenceStatus) documentIntelligenceStatus.textContent = 'Scan cancelled. Original unchanged. No new results displayed.';
+          return;
+        }
         if (documentIntelligenceResults) documentIntelligenceResults.innerHTML = `<section><h3>Privacy scan blocked</h3><p class="status-warn">${escapeHtml(err.message)}</p></section>`;
       } finally {
+        privacyScanController = null;
+        if (cancelPrivacyScan) cancelPrivacyScan.hidden = true;
         documentIntelligenceBusy = false;
         updateDocumentIntelligenceButtons();
       }
@@ -10907,7 +10927,7 @@ const localAiInstallPolls = new Map();
       try {
         const plan = await fetchJson('/api/local-ai/installation/prepare', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({model})});
         if (!panel.isConnected || panel.dataset.setupGeneration !== generation) return;
-        panel.innerHTML = `<strong>${escapeHtml(plan.label)}</strong><p>Ollama: ${plan.engine_installed ? 'already installed — reuse' : 'installation needed'}. Model: ${plan.model_installed ? 'already installed — skip download' : 'download needed'}.</p><p>Estimated download: ${(Number(plan.download_bytes || 0) / 1e9).toFixed(1)} GB. Space budget with reserve: ${(Number(plan.required_disk_bytes || 0) / 1e9).toFixed(1)} GB.</p><p>${escapeHtml(plan.consent_text)}</p>${plan.eligible ? '<label><input type="checkbox" data-ai-install-consent> I agree to the listed installation, local start and fictional test.</label><button type="button" class="primary-action" data-ai-install-start disabled>Set up now</button>' : '<p role="alert">Setup is blocked: ' + escapeHtml((plan.blockers || []).join(', ')) + '. Close unused apps or free space, then check again. Existing models are not overwritten.</p>'}<p>Licenses: <a href="https://github.com/ollama/ollama/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Ollama</a> · <a href="https://huggingface.co/Qwen/Qwen3-4B/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Qwen</a></p>`;
+        panel.innerHTML = `<strong>${escapeHtml(plan.label)}</strong><p>Ollama: ${plan.engine_installed ? 'already installed — reuse' : 'installation needed'}. ${escapeHtml(plan.guidance || (plan.model_installed ? 'Model already installed — skip download.' : 'Model download needed.'))}</p><p>Estimated download: ${(Number(plan.download_bytes || 0) / 1e9).toFixed(1)} GB. Space budget with reserve: ${(Number(plan.required_disk_bytes || 0) / 1e9).toFixed(1)} GB.</p><p>${escapeHtml(plan.consent_text)}</p>${plan.eligible ? '<label><input type="checkbox" data-ai-install-consent> I agree to the listed installation, local start and fictional test.</label><button type="button" class="primary-action" data-ai-install-start disabled>Set up now</button>' : '<p role="alert">Setup is blocked: ' + escapeHtml((plan.blockers || []).join(', ')) + '. ' + (plan.blockers?.some(code => code.startsWith('insufficient_')) ? 'Close unused apps or free space, then check again. ' : '') + 'Existing models are not overwritten. Basic chat remains available.</p>'}<p>Licenses: <a href="https://github.com/ollama/ollama/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Ollama</a> · <a href="https://huggingface.co/Qwen/Qwen3-4B/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Qwen</a></p>`;
         const consent = panel.querySelector('[data-ai-install-consent]');
         const start = panel.querySelector('[data-ai-install-start]');
         consent?.addEventListener('change', () => { start.disabled = !consent.checked; });
