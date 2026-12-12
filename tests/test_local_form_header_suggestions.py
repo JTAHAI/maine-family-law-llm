@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from workbench_client import working_client
 
 from legal.documents.workspace import create_document
 from legal.forms.header_suggestions import build_header_suggestions
@@ -52,7 +53,7 @@ def test_header_suggestion_api_is_matter_scoped_encrypted_audited_and_preserves_
     monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kwargs: {"status": "pass", "build_id": "f" * 24, "forms": _forms()})
     monkeypatch.setenv("MAINE_MATTER_STORE_KEY", "fictional-test-key")
     document = create_document(matter_a, title="Fictional form draft", content="FM-001", document_type="draft")
-    client = TestClient(api_module.app)
+    client = working_client(api_module)
     created = client.post("/api/forms/session", json={"document_id": document["document_id"], "selected_form_ids": ["FM-001"], "approved": True})
     assert created.status_code == 200
     session_id = created.json()["session_id"]

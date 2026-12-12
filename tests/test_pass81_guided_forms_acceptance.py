@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from workbench_client import working_client
 
 from legal.documents.workspace import commit_revision, create_document, propose_revision
 from legal.forms.session_store import GuidedFormSessionStore
@@ -64,7 +65,7 @@ def test_pass81_session_persists_validates_stale_forms_and_fails_closed(monkeypa
     monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kwargs: {"status": "pass", "build_id": "f" * 24, "forms": _forms()})
     monkeypatch.setenv("MAINE_MATTER_STORE_KEY", "fictional-test-key")
     document = create_document(matter_a, title="Fictional form draft", content="FM-001.", document_type="draft")
-    client = TestClient(api_module.app)
+    client = working_client(api_module)
     created = client.post("/api/forms/session", json={"document_id": document["document_id"], "selected_form_ids": ["FM-001"], "approved": True})
     assert created.status_code == 200
     session_id = created.json()["session_id"]
@@ -88,7 +89,7 @@ def test_pass81_session_validation_rejects_changed_document_revision(monkeypatch
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _root: [])
     monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kwargs: {"status": "pass", "build_id": "f" * 24, "forms": _forms()})
     document = create_document(root, title="Fictional form draft", content="FM-001.", document_type="draft")
-    client = TestClient(api_module.app)
+    client = working_client(api_module)
     created = client.post("/api/forms/session", json={"document_id": document["document_id"], "selected_form_ids": ["FM-001"], "approved": True})
     session_id = created.json()["session_id"]
     proposal = propose_revision(root, document["document_id"], content="Changed FM-001.", base_revision_id=document["current_revision_id"])
@@ -106,3 +107,46 @@ def test_pass81_production_ui_assets_are_mirrored_and_source_drillable():
     assert "Guided form session" in text
     assert "/api/forms/session" in text
     assert "Open exact official form source" in text
+
+
+def test_form_resume_partial_save_generation_and_invalidation(monkeypatch, tmp_path):
+    monkeypatch.setattr(api_module, "active_case_root", lambda: tmp_path)
+    monkeypatch.setattr(api_module, "load_case_search_records", lambda _: [])
+    catalog = {"status": "pass", "build_id": "f" * 24, "forms": _forms()}
+    monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kw: catalog)
+    monkeypatch.setenv("MFL_VAULT_KEY_ROOT", str(tmp_path / "vault"))
+    monkeypatch.delenv("MAINE_MATTER_STORE_KEY", raising=False)
+    doc = create_document(tmp_path, title="Fictional", content="FM-001.", document_type="draft")
+    client = working_client(api_module)
+    url = "/api/forms/session"
+    created = client.post(url, json={"document_id": doc["document_id"], "approved": True,
+                                      "selected_form_ids": ["FM-001"]}).json()
+    item = url + "/" + created["session_id"]
+    patch = {"approved": True, "expected_revision": 1, "reviewer_notes": "Fictional caption",
+             "form_values": {"FM-001": {"plaintiff_name": "Fictional Teal"}}}
+    assert client.patch(item, json={**patch, "approved": False}).status_code == 409
+    assert client.patch(item, json=patch).status_code == 200
+    assert client.patch(item, json=patch).status_code == 409
+    assert client.patch(item, json={"approved": True, "expected_revision": 2,
+        "form_values": {"FM-001": {"defendant_name": "Fictional Coral"}}}).status_code == 200
+    client = working_client(api_module)
+    saved = client.get(url, params={"document_id": doc["document_id"]}).json()["sessions"]
+    assert len(saved) == 1 and saved[0]["session_id"] == created["session_id"]
+    assert "Fictional Teal" not in str(saved)
+    reopened = client.get(item).json()["session"]
+    assert reopened["reviewer_notes"] == "Fictional caption"
+    assert len(reopened["form_values"]["FM-001"]) == 2
+    validation = client.post(item + "/validate", json={"confirmed": True}).json()
+    assert validation["validation"]["forms"][0]["missing_required_fields"]
+    assert client.get(item + "/working-copy").status_code == 409
+    generated = client.post(item + "/generate", json={"confirmed": True}).json()
+    download = client.get(generated["download_url"])
+    assert download.status_code == 200 and "Review required" in download.text
+    assert all(term in download.text for term in ("07/2026", "Fictional Teal", "Fictional Coral"))
+    from hashlib import sha256
+    assert client.get(item + "/receipt").json()["receipt"]["artifact_sha256"] == sha256(download.content).hexdigest()
+    assert not any(b"Fictional Teal" in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file())
+    catalog["build_id"] = "b" * 24
+    assert client.get(generated["download_url"]).status_code == 409
+    assert client.post(item + "/generate", json={"confirmed": True}).status_code == 409
+    assert client.get(item).json()["session"]["form_values"] == reopened["form_values"]

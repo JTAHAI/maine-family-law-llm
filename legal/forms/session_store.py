@@ -14,7 +14,7 @@ from typing import Any
 
 from legal.matter.intake_workbench import IntakeWorkbenchError
 from legal.security.durable_io import atomic_write_bytes, exclusive_file_lock
-from legal.security.local_encryption import LocalEnvelopeEncryptor
+from legal.security.local_encryption import LocalEnvelopeEncryptor, default_matter_passphrase
 from legal.security.strict_json import strict_json_load_path
 
 
@@ -40,9 +40,14 @@ class GuidedFormSessionStore:
         if not self.case_root.is_dir() or self.case_root.is_symlink() or (self.root.exists() and self.root.is_symlink()):
             raise IntakeWorkbenchError("guided_form_session_store_unavailable", 409)
         self.scope = hashlib.sha256(str(self.case_root).encode()).hexdigest()[:24]
-        self.encryptor = LocalEnvelopeEncryptor(
-            encryption_key or os.environ.get("MAINE_MATTER_STORE_KEY") or "local-development-key-change-me"
-        )
+        configured = encryption_key if encryption_key is not None else os.environ.get("MAINE_MATTER_STORE_KEY")
+        try:
+            self.encryptor = LocalEnvelopeEncryptor(default_matter_passphrase() if configured is None else configured)
+            if configured is None:
+                # Only the legacy, read-only envelope uses this migration credential.
+                self.encryptor.legacy_passphrases.append(LocalEnvelopeEncryptor.development_default.encode())
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise IntakeWorkbenchError("guided_form_session_key_unavailable", 409) from exc
 
     @property
     def path(self) -> Path:
@@ -71,7 +76,10 @@ class GuidedFormSessionStore:
         return state
 
     def _save(self, state: dict[str, Any]) -> None:
-        atomic_write_bytes(self.path, json.dumps(self.encryptor.encrypt_json(state), sort_keys=True).encode(), mode=0o600)
+        data = json.dumps(self.encryptor.encrypt_json(state), sort_keys=True).encode()
+        if len(data) > 16 * 1024 * 1024:
+            raise IntakeWorkbenchError("guided_form_session_storage_limit", 409)
+        atomic_write_bytes(self.path, data, mode=0o600)
 
     @staticmethod
     def _id(session_id: str) -> str:
@@ -95,6 +103,8 @@ class GuidedFormSessionStore:
                 "event_id": f"guided_form_session_{uuid.uuid4().hex}",
                 "at": _now(),
                 "action": action,
+                "session_revision": result["revision"],
+                "session_digest": _digest(result),
                 "session_id": session_id,
                 "previous_event_hash": str(state["ledger"][-1].get("event_hash") or "") if state["ledger"] else "",
                 "review_required": True,
@@ -114,6 +124,7 @@ class GuidedFormSessionStore:
             row = deepcopy(session)
             row["session_id"] = session_id
             row["created_at"] = str(row.get("created_at") or _now())
+            row["revision"] = 1
             row["updated_at"] = _now()
             row["review_required"] = True
             row["filing_ready"] = False
@@ -129,6 +140,11 @@ class GuidedFormSessionStore:
             raise IntakeWorkbenchError("forms_session_not_found", 404)
         return self.public(session)
 
+    def summaries(self, document_id: str) -> list[dict[str, Any]]:
+        keys = ("session_id", "selected_form_ids", "updated_at", "revision", "review_required")
+        return [{key: row.get(key) for key in keys} for row in reversed(self._load()["sessions"])
+                if row.get("document_id") == document_id]
+
     def replace(self, session: dict[str, Any], *, action: str) -> dict[str, Any]:
         session_id = self._id(str(session.get("session_id") or ""))
 
@@ -136,7 +152,16 @@ class GuidedFormSessionStore:
             index = next((idx for idx, row in enumerate(state["sessions"]) if row.get("session_id") == session_id), None)
             if index is None:
                 raise IntakeWorkbenchError("forms_session_not_found", 404)
+            previous = state["sessions"][index]
+            if previous.get("revision", 0) != session.get("revision", 0):
+                raise IntakeWorkbenchError("forms_session_revision_conflict", 409)
+            if any(previous.get(key) != session.get(key) for key in ("document_id", "build_id")):
+                raise IntakeWorkbenchError("forms_session_binding_changed", 409)
             row = deepcopy(session)
+            row["revision"] = previous.get("revision", 0) + 1
+            if action in {"patch_guided_form_session", "apply_source_bound_header_suggestions"}:
+                row["completion_id"] = ""
+                row.pop("working_copy", None)
             row["session_id"] = session_id
             row["updated_at"] = _now()
             row["review_required"] = True

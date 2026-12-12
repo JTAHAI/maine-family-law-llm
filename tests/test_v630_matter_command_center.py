@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from workbench_client import working_client
 
 from maine_family_law_llm import api as api_module
 
@@ -36,7 +37,7 @@ def _records() -> list[dict[str, object]]:
 def _client(monkeypatch, case_root: Path, records: list[dict[str, object]]) -> TestClient:
     monkeypatch.setattr(api_module, "active_case_root", lambda: case_root)
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _root: records)
-    return TestClient(api_module.app)
+    return working_client(api_module)
 
 
 def test_v630_matter_command_center_snapshot_packet_compare_and_stale_detection(monkeypatch, tmp_path: Path) -> None:
@@ -45,7 +46,7 @@ def test_v630_matter_command_center_snapshot_packet_compare_and_stale_detection(
     client = _client(monkeypatch, case_root, _records())
 
     snapshot = client.post(
-        "/api/matters/M-100/review-snapshot",
+        f"/api/matters/{client.headers['X-MFLL-Matter-Id']}/review-snapshot",
         json={"approved": True, "variant": "metadata_only"},
     )
     assert snapshot.status_code == 200
@@ -56,7 +57,7 @@ def test_v630_matter_command_center_snapshot_packet_compare_and_stale_detection(
     assert all("text" not in row for row in snapshot_payload["included_records"])
 
     packet = client.post(
-        "/api/matters/M-100/evidence-packet",
+        f"/api/matters/{client.headers['X-MFLL-Matter-Id']}/evidence-packet",
         json={"approved": True, "variant": "metadata_only", "snapshot_id": snapshot_payload["snapshot_id"]},
     )
     assert packet.status_code == 200
@@ -88,7 +89,7 @@ def test_v630_matter_command_center_snapshot_packet_compare_and_stale_detection(
     assert reviewed.json()["review_status"] == "approve_review"
 
     second_packet = client.post(
-        "/api/matters/M-100/evidence-packet",
+        f"/api/matters/{client.headers['X-MFLL-Matter-Id']}/evidence-packet",
         json={"approved": True, "variant": "metadata_only"},
     )
     assert second_packet.status_code == 200
@@ -99,7 +100,7 @@ def test_v630_matter_command_center_snapshot_packet_compare_and_stale_detection(
     assert compare.status_code == 200
     assert compare.json()["same_record_scope"] is True
 
-    list_response = client.get("/api/matters/M-100/evidence-packets")
+    list_response = client.get(f"/api/matters/{client.headers['X-MFLL-Matter-Id']}/evidence-packets")
     assert list_response.status_code == 200
     assert list_response.json()["count"] >= 1
 
@@ -120,7 +121,7 @@ def test_v630_matter_command_center_snapshot_packet_compare_and_stale_detection(
             },
         ],
     )
-    command_center = mutated_client.get("/api/matters/M-100/command-center")
+    command_center = mutated_client.get(f"/api/matters/{client.headers['X-MFLL-Matter-Id']}/command-center")
     assert command_center.status_code == 200
     command_center_payload = command_center.json()
     assert command_center_payload["stale_snapshot_detected"] is True
@@ -147,20 +148,20 @@ def test_selected_parent_scope_is_current_until_its_sources_change(monkeypatch, 
         "source_hash": "a" * 64, "text": "Fictional selected page text.",
     }]
     client = _client(monkeypatch, case_root, records)
-    snapshot = client.post("/api/matters/M-SCOPED/review-snapshot", json={
+    snapshot = client.post(f"/api/matters/{client.headers['X-MFLL-Matter-Id']}/review-snapshot", json={
         "approved": True, "variant": "metadata_only", "selected_record_ids": ["ORDER-1"],
     })
     assert snapshot.status_code == 200
     assert {row["evidence_id"] for row in snapshot.json()["included_records"]} == {"ORDER-1", "ORDER-1-P0001"}
-    current = client.get("/api/matters/M-SCOPED/command-center").json()
+    current = client.get(f"/api/matters/{client.headers['X-MFLL-Matter-Id']}/command-center").json()
     assert current["stale_snapshot_detected"] is False
     assert current["stale_reasons"] == []
-    packet = client.post("/api/matters/M-SCOPED/evidence-packet", json={
+    packet = client.post(f"/api/matters/{client.headers['X-MFLL-Matter-Id']}/evidence-packet", json={
         "approved": True, "variant": "metadata_only", "selected_record_ids": ["ORDER-1"],
         "snapshot_id": snapshot.json()["snapshot_id"],
     })
     assert packet.status_code == 200 and packet.json()["stale_snapshot_detected"] is False
     records[-1]["source_hash"] = "c" * 64
-    changed = client.get("/api/matters/M-SCOPED/command-center").json()
+    changed = client.get(f"/api/matters/{client.headers['X-MFLL-Matter-Id']}/command-center").json()
     assert changed["stale_snapshot_detected"] is True
     assert "matter_snapshot_source_changed" in changed["stale_reasons"]

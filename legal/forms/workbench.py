@@ -296,6 +296,7 @@ class MaineFindingsFormsStore:
         *,
         form_values: dict[str, Any],
         confirmed: bool = False,
+        persist_artifacts: bool = True,
     ) -> dict[str, Any]:
         if confirmed is not True:
             raise MaineFindingsFormsError("explicit_confirmation_required", "Explicit confirmation is required.", status_code=409)
@@ -351,6 +352,13 @@ class MaineFindingsFormsStore:
         completion_id = _sha({key: value for key, value in completion.items() if key != "generated_at"})[:24]
         completion["completion_id"] = completion_id
         completion["completion_sha256"] = _sha(completion)
+        if not persist_artifacts:
+            # Guided sessions store this object inside their encrypted, revision-checked transaction.
+            return {
+                "status": "completed_blocked" if completion["blockers"] else "completed_review_required",
+                "build_id": build_id, "completion_id": completion_id, "completion": completion,
+                "artifacts": [], "review_required": True, "filing_ready": False,
+            }
         output_dir = self.builds / build_id / "completions" / completion_id
         if output_dir.exists():
             verification = self.verify_completion(build_id, completion_id)
@@ -379,7 +387,7 @@ class MaineFindingsFormsStore:
                     "review_required": True,
                 }
                 receipt["receipt_sha256"] = _sha(receipt)
-                text_bytes = self._completion_text(completion).encode("utf-8")
+                text_bytes = self.completion_text(completion).encode("utf-8")
                 receipt_bytes = json.dumps(receipt, indent=2, sort_keys=True).encode("utf-8")
                 files = {
                     "form-working-copy.json": working,
@@ -596,10 +604,11 @@ class MaineFindingsFormsStore:
         return f"<!doctype html><html><head><meta charset='utf-8'><title>Maine findings and forms review</title></head><body><h1>{html.escape(packet.get('document_title') or 'Document')}</h1><p>Review required. No legal conclusion or filing readiness is determined.</p><h2>Best-interest findings matrix</h2><table><thead><tr><th>Factor</th><th>Status</th><th>Candidate record spans</th></tr></thead><tbody>{rows}</tbody></table><h2>Selected forms</h2><ul>{selected}</ul><h2>Blockers</h2><ul>{blockers}</ul><p><code>{html.escape(packet.get('packet_sha256') or '')}</code></p></body></html>"
 
     @staticmethod
-    def _completion_text(completion: dict[str, Any]) -> str:
+    def completion_text(completion: dict[str, Any]) -> str:
         lines = ["MAINE COURT FORM WORKING COPY", "Review required. This is not an official completed court PDF.", ""]
         for form in completion.get("forms") or []:
             lines.extend([f"[{form.get('form_id')}] {form.get('title')}", f"Version: {form.get('version_date') or 'unknown'} · Freshness: {form.get('freshness_status') or 'unknown'}"])
+            lines.append(f"Source: {form.get('source_id') or 'unknown'}")
             for name, value in sorted((form.get("fields") or {}).items()):
                 lines.append(f"{name}: {value}")
             if form.get("missing_required_fields"):

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from workbench_client import working_client
 
 from legal.documents.workspace import create_document, propose_revision, commit_revision
 from legal.drafting.findings_engine import Rule52BestInterestFindingsEngine
@@ -179,7 +180,7 @@ def test_api_routes_and_artifact_capabilities(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(api_module, "active_case_root", lambda: case)
     monkeypatch.setattr(api_module, "load_case_search_records", lambda root: _records())
     monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kwargs: {"status": "pass", "build_id": "a" * 24, "forms": _forms(), "count": 2})
-    client = TestClient(api_module.app)
+    client = working_client(api_module)
 
     status = client.get(f"/api/findings-forms/status?document_id={doc['document_id']}")
     assert status.status_code == 200
@@ -211,7 +212,7 @@ def test_v5110_exact_findings_and_forms_alias_routes(monkeypatch, tmp_path: Path
     monkeypatch.setattr(api_module, "active_case_root", lambda: case)
     monkeypatch.setattr(api_module, "load_case_search_records", lambda root: _records())
     monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kwargs: {"status": "pass", "build_id": "a" * 24, "forms": _forms(), "count": 2})
-    client = TestClient(api_module.app)
+    client = working_client(api_module)
 
     matrix = client.post(
         "/api/findings/matrix/build",
