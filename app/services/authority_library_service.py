@@ -20,7 +20,7 @@ from legal.production.authority_product import AuthorityProductPublisher, Author
 from legal.production.source_update_engine import SourceUpdateEngine
 from legal.authority_store.authority_layer import ParsedAuthorityIndexBuilder
 from legal.retrieval.index_builder import RetrievalIndexBuilder
-from legal.security.durable_io import exclusive_file_lock
+from legal.security.durable_io import atomic_write_bytes, exclusive_file_lock, read_bounded_regular_file
 from app.services.authority_product_service import AuthorityProductService
 
 
@@ -148,19 +148,7 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise ValueError("authority control record may not be a symlink")
-    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    try:
-        with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+    atomic_write_bytes(path, (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode())
 
 
 def _source_class_group(source_class: str) -> str:
@@ -237,6 +225,7 @@ class _FixtureFetcher:
             content_type=content_type,
             status_code=200,
             final_url=target.url,
+            fetch_metadata={"fixture_mode": True, "fixture_name": fixture_name},
         )
 
 
@@ -891,6 +880,15 @@ class AuthorityLibraryService:
     def activate_build(self, build_id: str, *, operation: str = "activate") -> dict[str, Any]:
         """Atomically activate an already staged and verified authority build."""
         root = self._require_data_root()
+        if operation not in {"activate", "rollback"}:
+            return {"status": "blocked", "blockers": ["authority_activation_operation_invalid"], "review_required": True}
+        product_root = root / "authority_product"
+        if product_root.is_symlink():
+            return {"status": "blocked", "blockers": ["authority_product_root_symlinked"], "review_required": True}
+        with exclusive_file_lock(product_root / ".activation.lock"):
+            return self._activate_locked(root, build_id, operation)
+
+    def _activate_locked(self, root: Path, build_id: str, operation: str) -> dict[str, Any]:
         manifest, blockers = self._verified_build_manifest(root, build_id)
         if manifest is None:
             return {"status": "blocked", "build_id": str(build_id or ""), "blockers": blockers, "review_required": True}
@@ -1018,14 +1016,33 @@ class AuthorityLibraryService:
             job.started_at = _utc_now()
             try:
                 fetcher = self._build_fetcher(targets, fixture_mode=fixture_mode, allow_live=allow_live, force_refresh=force_refresh)
-                ingestor = OfficialAuthorityIngestor(fetcher=fetcher, snapshot_base_dir=root / "official_authority_store" / "snapshots")
-                ingested = ingestor.ingest_all(targets, continue_on_error=True)
+                store = root / "official_authority_store"
+                manifest_path = store / "source_manifest.json"
+                prior_bytes = read_bounded_regular_file(manifest_path, max_bytes=64 * 1024 * 1024) if manifest_path.exists() else None
+                prior_rows = json.loads(prior_bytes) if prior_bytes is not None else []
+                if not isinstance(prior_rows, list) or any(
+                    not isinstance(row, dict) or not isinstance(row.get("source_id"), str) or not row["source_id"].strip()
+                    for row in prior_rows
+                ):
+                    raise ValueError("authority_manifest_invalid")
+                existing = {row["source_id"]: row for row in prior_rows}
+                if len(existing) != len(prior_rows):
+                    raise ValueError("authority_manifest_duplicate_source")
+                ingestor = OfficialAuthorityIngestor(fetcher=fetcher, snapshot_base_dir=store / "snapshots")
+                pending = [
+                    target for target in targets
+                    if force_refresh or not ingestor.can_reuse(
+                        target, existing.get(ingestor.source_id_for_target(target), {}), fixture_mode=fixture_mode
+                    )
+                ]
+                ingested = ingestor.ingest_all(pending, continue_on_error=True)
                 if job.cancel_requested:
                     job.status = "canceled"
                     job.message = "Update canceled before publication."
                     return
                 failed_path = ingestor.write_failure_report()
-                if not ingested or ingestor.failed:
+                if (not targets or ingestor.failed or len(ingested) != len(pending)
+                        or any(item.source_record.parser_status not in {"parsed", "snapshot_only"} for item in ingested)):
                     job.status = "failed"
                     job.message = "Authority refresh incomplete. The prior manifest and active build remain available."
                     job.result = {
@@ -1039,26 +1056,36 @@ class AuthorityLibraryService:
                         "review_required": True,
                     }
                     return
-                snapshot_manifest_path = ingestor.write_manifest([item.to_dict() for item in ingested])
-                # The ingestor keeps its working manifest beside snapshots, but
-                # every downstream authority gate reads the canonical external
-                # store location.  Promote the completed manifest atomically so
-                # an interrupted update cannot leave mixed generations behind.
-                manifest_path = root / "official_authority_store" / "source_manifest.json"
-                with exclusive_file_lock(manifest_path.parent / ".manifest.lock"):
-                    _atomic_write_json(manifest_path, _load_json(snapshot_manifest_path))
-                update_report = SourceUpdateEngine(data_root=root).run(write_report=True)
-                parsed_report = ParsedAuthorityStoreBuilder(data_root=root).build()
-                ParsedAuthorityIndexBuilder(data_root=root).build(write=True)
-                retrieval_report = RetrievalIndexBuilder(data_root=root, repo_root=self.repo_root).build()
-                publication = AuthorityProductPublisher(data_root=root, repo_root=self.repo_root).publish(product_version="authority-library", activate=False)
-                verification = AuthorityProductVerifier(data_root=root, repo_root=self.repo_root).verify(build_id=publication.build_id)
-                staged = publication.status == "pass" and verification.status == "pass" and not ingestor.failed
+                # A scoped refresh must retain the other previously admitted
+                # rows. Compare again under the CLI's lock before replacing.
+                existing.update({item.source_record.source_id: item.to_dict() for item in ingested})
+                staged = False
+                with exclusive_file_lock(store / ".manifest.lock"):
+                    current = read_bounded_regular_file(manifest_path, max_bytes=64 * 1024 * 1024) if manifest_path.exists() else None
+                    if current != prior_bytes:
+                        raise ValueError("authority_manifest_changed_during_refresh")
+                    snapshot_manifest_path = ingestor.write_manifest(list(existing.values()))
+                    try:
+                        _atomic_write_json(manifest_path, _load_json(snapshot_manifest_path))
+                        update_report = SourceUpdateEngine(data_root=root).run(write_report=True)
+                        parsed_report = ParsedAuthorityStoreBuilder(data_root=root).build()
+                        ParsedAuthorityIndexBuilder(data_root=root).build(write=True)
+                        retrieval_report = RetrievalIndexBuilder(data_root=root, repo_root=self.repo_root).build()
+                        publication = AuthorityProductPublisher(data_root=root, repo_root=self.repo_root).publish(
+                            product_version="authority-library", activate=False
+                        )
+                        verification = AuthorityProductVerifier(data_root=root, repo_root=self.repo_root).verify(build_id=publication.build_id)
+                        staged = (publication.status == "pass" and verification.status == "pass"
+                                  and parsed_report.status == "pass" and not job.cancel_requested)
+                    finally:
+                        if not staged and prior_bytes is not None:
+                            atomic_write_bytes(manifest_path, prior_bytes)
                 build_diff = self.compare_builds(str(publication.build_id or "")) if staged else {}
                 job.result = {
                     "status": "staged" if staged else "partial",
                     "build_id": publication.build_id,
                     "target_count": len(targets),
+                    "reused_count": len(targets) - len(pending),
                     "ingested_count": len(ingested),
                     "failed_count": len(ingestor.failed),
                     "manifest_path": _mask_path(manifest_path),

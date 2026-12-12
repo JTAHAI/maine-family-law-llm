@@ -429,7 +429,9 @@ class ParsedAuthorityStoreBuilder:
                 section, _audit = parse_revisor_section_html(text, source_id=source_id, url=str(record.get("source_url_or_path") or ""))
                 return "statutes/statute_sections.jsonl", [
                     {
-                        **_base_record(record, authority_kind="statute_section", source_span=span),
+                        **_base_record(record, authority_kind="statute_section", source_span={
+                            "start_offset": 0, "end_offset": len(section.text),
+                        }),
                         "record_id": section.document_id,
                         "title": section.title,
                         "citation": section.citation,

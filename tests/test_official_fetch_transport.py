@@ -77,6 +77,54 @@ def test_relative_redirect_is_followed_and_chain_is_recorded(transport):
     assert calls == [source.url, final]
 
 
+@pytest.mark.parametrize("body", [b"", b"<html><title>404 Not Found</title></html>",
+                                  b"<html><body><h1>Service unavailable</h1></body></html>", b"%PDF-1.5"])
+def test_default_policy_refuses_error_or_incompatible_html(transport, body):
+    fetcher, _, routes = transport
+    fetcher.max_response_bytes = 256
+    fetcher.strict_content_type = False
+    source = target(mime="text/html")
+    routes[source.url] = lambda: Response(source.url, body)
+    with pytest.raises(OfficialSourceFetchError) as error:
+        fetcher.fetch(source)
+    assert error.value.attempts[-1].status == "content_type_mismatch"
+
+
+def test_each_source_redirect_rechecks_destination_robots(transport):
+    fetcher, calls, routes = transport
+    fetcher.max_response_bytes = 128
+    fetcher.respect_robots_txt = True
+    source = target()
+    robots = "https://www.courts.maine.gov/robots.txt"
+    routes[robots] = lambda: Response(robots, b"User-agent: *\nDisallow: /removed\n")
+    routes[source.url] = lambda: Response(source.url, status=302, Location="/removed")
+    with pytest.raises(OfficialSourceFetchError) as error:
+        fetcher.fetch(source)
+    assert error.value.code == "robots_disallow"
+    assert calls == [robots, source.url]
+
+
+@pytest.mark.parametrize("body,length", [(b"123456789", "8"), (b"1234567", "8"), (b"<html>", "6")])
+def test_invalid_robots_never_authorizes_source(transport, body, length):
+    fetcher, calls, routes = transport
+    fetcher.max_response_bytes = 8
+    fetcher.respect_robots_txt = True
+    robots = "https://www.courts.maine.gov/robots.txt"
+    routes[robots] = lambda: Response(robots, body, Content_Length=length)
+    with pytest.raises(OfficialSourceFetchError) as error:
+        fetcher.fetch(target())
+    assert error.value.code == "robots_disallow"
+    assert calls == [robots]
+
+
+def test_short_reads_accumulate_to_exact_cap(transport):
+    fetcher, _, routes = transport
+    source = target()
+    fetcher.max_response_bytes = 11
+    routes[source.url] = lambda: Response(source.url, b"12345678901", Content_Length="11")
+    assert fetcher.fetch(source).content == b"12345678901"
+
+
 @pytest.mark.parametrize("robots", [False, True])
 def test_redirect_escape_refused_for_sources_and_robots(transport, robots):
     fetcher, calls, routes = transport

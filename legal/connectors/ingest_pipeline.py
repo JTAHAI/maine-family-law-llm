@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +15,7 @@ from legal.connectors.pdf_text import extract_pdf_text
 from legal.connectors.maine_sjc_opinions import parse_law_court_opinion_index, parse_law_court_opinion_text
 from legal.corpus.source_normalizer import stable_source_id
 from legal.corpus.source_registry import SourceRecord
-from legal.corpus.source_snapshotter import SourceSnapshotter
+from legal.corpus.source_snapshotter import SourceSnapshot, SourceSnapshotter
 from legal.data_boundaries import DataClass
 
 
@@ -91,10 +91,44 @@ class OfficialAuthorityIngestor:
         self.fetcher = fetcher
         self.snapshotter = SourceSnapshotter(snapshot_base_dir)
         self.failed: list[FailedAuthorityIngestion] = []
+        self._staged: dict[str, SourceSnapshot] = {}
 
     @staticmethod
     def source_id_for_target(target: SourceTarget) -> str:
         return stable_source_id(target.source_class, target.url)
+
+    def can_reuse(self, target: SourceTarget, row: dict[str, Any], *, fixture_mode: bool) -> bool:
+        """Reuse only the same verified target for a short retry window.
+
+        This is an acquisition cache, not a freshness or current-law decision.
+        Never restamp the observed retrieval time on a cache hit.
+        """
+        source_id = self.source_id_for_target(target)
+        metadata = row.get("metadata")
+        if (not isinstance(metadata, dict) or row.get("source_id") != source_id
+                or row.get("source_url_or_path") != target.url or row.get("source_class") != target.source_class
+                or row.get("jurisdiction") != target.jurisdiction or metadata.get("target_id") != target.target_id
+                or metadata.get("expected_content_type") != target.expected_content_type
+                or row.get("parser_status") not in {"parsed", "snapshot_only"}
+                or metadata.get("retrieval_admission") == "quarantined"):
+            return False
+        try:
+            observed = datetime.fromisoformat(str(row.get("retrieved_at")))
+            if not timedelta() <= datetime.now(timezone.utc) - observed <= timedelta(hours=24):
+                return False
+            persisted = self.snapshotter.verify_snapshot(
+                source_id=source_id, digest=str(row.get("hash")), path=Path(str(row.get("snapshot_path")))
+            )
+        except (ValueError, OSError, TypeError):
+            return False
+        fetch = metadata.get("fetch_metadata")
+        return (
+            persisted.get("url") == target.url and persisted.get("parser_name") == target.parser_name
+            and persisted.get("target_id") == target.target_id and persisted.get("status_code") == 200
+            and isinstance(fetch, dict) and bool(fetch.get("fixture_mode")) == fixture_mode
+            and isinstance(persisted.get("fetch_metadata"), dict)
+            and bool(persisted["fetch_metadata"].get("fixture_mode")) == fixture_mode
+        )
 
     def _parse(
         self, retrieved: RetrievedSource, *, source_id: str
@@ -204,22 +238,28 @@ class OfficialAuthorityIngestor:
         )
         return audit, canonical_count, examples, freshness_status
 
-    def ingest_target(self, target: SourceTarget) -> IngestedAuthority:
+    def ingest_target(self, target: SourceTarget, *, stage: bool = False) -> IngestedAuthority:
         problems = target.validate()
         if problems:
             raise ValueError(f"invalid source target {target.target_id!r}: {', '.join(problems)}")
         source_id = self.source_id_for_target(target)
         retrieved = self.fetcher.fetch(target)
-        snapshot = self.snapshotter.write(retrieved, source_id=source_id)
+        if retrieved.target != target or retrieved.status_code not in (None, 200):
+            raise ValueError("authority_retrieval_identity_or_status_invalid")
         audit, canonical_count, examples, freshness_status = self._parse(retrieved, source_id=source_id)
         parser_status = audit.status
+        admissible = parser_status in {"parsed", "snapshot_only"}
+        snapshot = self.snapshotter.write(retrieved, source_id=source_id, publish=not stage and admissible)
+        if stage and admissible:
+            self._staged[source_id] = snapshot
+        previous = snapshot.previous_sha256 if snapshot.previous_sha256 != snapshot.sha256 else ""
         metadata: dict[str, Any] = {
             "target_id": target.target_id,
             "content_type": retrieved.content_type,
             "status_code": retrieved.status_code,
             "final_url": retrieved.final_url,
             "byte_count": len(retrieved.content),
-            "previous_sha256": snapshot.previous_sha256 or None,
+            "previous_sha256": previous or None,
             "fetch_metadata": retrieved.fetch_metadata,
             "snapshot_relative_path": str(Path(snapshot.raw_path).relative_to(self.snapshotter.base_dir).as_posix()),
             "expected_content_type": target.expected_content_type,
@@ -229,7 +269,7 @@ class OfficialAuthorityIngestor:
         # useful for a future repair, but it is never an admissible retrieval
         # source. Preserve it outside the repo and make that exclusion explicit
         # for every downstream builder and release audit.
-        if parser_status not in {"parsed", "snapshot_only"}:
+        if not admissible:
             metadata.update(
                 {
                     "retrieval_admission": "quarantined",
@@ -255,7 +295,7 @@ class OfficialAuthorityIngestor:
             snapshot_path=str(snapshot.raw_path),
             parser_audit=audit,
             canonical_count=canonical_count,
-            canonical_examples=[{**example, "previous_sha256": snapshot.previous_sha256 or None} for example in examples],
+            canonical_examples=[{**example, "previous_sha256": previous or None} for example in examples],
         )
 
     def ingest_all(
@@ -266,9 +306,10 @@ class OfficialAuthorityIngestor:
     ) -> list[IngestedAuthority]:
         ingested: list[IngestedAuthority] = []
         self.failed = []
+        self._staged.clear()
         for target in targets:
             try:
-                ingested.append(self.ingest_target(target))
+                ingested.append(self.ingest_target(target, stage=True))
             except OfficialSourceFetchError as exc:
                 failure = FailedAuthorityIngestion.from_exception(exc)
                 self.failed.append(failure)
@@ -290,7 +331,27 @@ class OfficialAuthorityIngestor:
                 records.append(item.to_dict())
             else:
                 records.append(item)
-        return self.snapshotter.write_manifest(records, filename=filename)
+        manifest = self.snapshotter.base_dir / filename
+        if manifest.exists() and (self.failed or not records):
+            raise ValueError("authority_refresh_incomplete")
+        for item in records:
+            staged = self._staged.get(item.get("source_id"))
+            if staged:
+                if item.get("hash") != staged.sha256 or item.get("snapshot_path") != str(staged.raw_path):
+                    raise ValueError("authority_staged_manifest_mismatch")
+                self.snapshotter.verify_snapshot(
+                    source_id=staged.source_id, digest=staged.sha256, path=staged.raw_path
+                )
+        manifest = self.snapshotter.write_manifest(records, filename=filename)
+        # The durable manifest is authoritative. Never advance a source's
+        # convenience pointer for an abandoned or incomplete batch.
+        if not self.failed:
+            for item in records:
+                staged = self._staged.get(item.get("source_id"))
+                if staged:
+                    self.snapshotter.publish_staged(staged)
+        self._staged.clear()
+        return manifest
 
     def write_failure_report(self, *, filename: str = "failed_sources.json") -> Path:
         report = {

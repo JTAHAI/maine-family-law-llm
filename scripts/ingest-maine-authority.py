@@ -241,27 +241,46 @@ def main() -> int:
         strict_content_type=args.strict_content_type,
     )
     ingestor = OfficialAuthorityIngestor(fetcher=fetcher, snapshot_base_dir=official_store)
-    ingested = ingestor.ingest_all(targets, continue_on_error=not args.fail_fast)
-    manifest_records = [item.to_dict() for item in ingested]
     manifest_path = official_store / "source_manifest.json"
-    prior_manifest_count = 0
-    manifest_changed = bool(manifest_records) and not ingestor.failed
+    # Serialize read/plan/stage/publish. A second process must not overwrite
+    # the first process's completed append with a stale manifest view.
     with exclusive_file_lock(official_store / ".manifest.lock"):
-        if manifest_path.exists() and (args.append_existing_manifest or not manifest_changed):
+        loaded = []
+        if manifest_path.exists():
             loaded = json.loads(read_bounded_regular_file(manifest_path, max_bytes=64 * 1024 * 1024))
-            if not isinstance(loaded, list):
-                raise SystemExit("Existing source_manifest.json must be a JSON array before append.")
-            prior_manifest_count = len(loaded)
-            manifest_records = _merge_manifest_records(loaded, manifest_records) if manifest_changed else loaded
+            if not isinstance(loaded, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get("source_id"), str) or not row["source_id"].strip()
+                for row in loaded
+            ):
+                raise SystemExit("Existing source_manifest.json must contain identified source rows.")
+        previous = {row["source_id"]: row for row in loaded}
+        if len(previous) != len(loaded):
+            raise SystemExit("Existing source_manifest.json contains duplicate source IDs.")
+        requested = {ingestor.source_id_for_target(target): target for target in targets}
+        if len(requested) != len(targets):
+            raise SystemExit("Selected targets contain duplicate source identities.")
+        pending = [
+            target for source_id, target in requested.items()
+            if args.force_refresh or not ingestor.can_reuse(target, previous.get(source_id, {}), fixture_mode=args.fixture_mode)
+        ]
+        ingested = ingestor.ingest_all(pending, continue_on_error=not args.fail_fast)
+        incoming = {item.source_record.source_id: item.to_dict() for item in ingested}
+        complete = bool(targets) and not ingestor.failed and len(incoming) == len(pending) and all(
+            row["parser_status"] in {"parsed", "snapshot_only"} for row in incoming.values()
+        )
+        manifest_records = loaded
+        if complete:
+            selected = [incoming.get(key) or previous[key] for key in requested]
+            partial_selection = args.target_id or args.source_class or args.max_targets is not None
+            manifest_records = _merge_manifest_records(loaded, selected) if args.append_existing_manifest or partial_selection else selected
+        manifest_changed = manifest_records != loaded
         if manifest_changed:
             manifest_path = ingestor.write_manifest(manifest_records)
-        elif not manifest_path.exists():
-            manifest_records = []
         failure_report_path = ingestor.write_failure_report()
         run_report_path = ingestor.write_ingest_run_report(ingested=ingested, manifest_path=manifest_path)
 
     result = {
-        "status": "pass" if manifest_changed else "partial",
+        "status": "pass" if complete else "partial",
         "target_count": len(targets),
         "ingested_count": len(ingested),
         "failed_count": len(ingestor.failed),
@@ -271,7 +290,8 @@ def main() -> int:
         "force_refresh": bool(args.force_refresh),
         "manifest_path": str(manifest_path),
         "manifest_changed": manifest_changed,
-        "prior_manifest_count": prior_manifest_count,
+        "prior_manifest_count": len(loaded),
+        "reused_count": len(targets) - len(pending),
         "manifest_record_count": len(manifest_records),
         "append_existing_manifest": bool(args.append_existing_manifest),
         "failure_report_path": str(failure_report_path),
@@ -284,7 +304,7 @@ def main() -> int:
         print(json.dumps(result, indent=2, sort_keys=True))
     if args.human_report:
         print(_human_report(result))
-    return 0 if manifest_changed else 2
+    return 0 if complete else 2
 
 
 if __name__ == "__main__":

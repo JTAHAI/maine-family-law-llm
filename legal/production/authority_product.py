@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import shutil
-import tempfile
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from legal.data_boundaries.storage_layout import is_inside_project_repo
+from legal.security.durable_io import atomic_write_bytes, exclusive_file_lock, read_bounded_regular_file
 
 _MAX_CONTROL_FILE_BYTES = 64 * 1024 * 1024
 _MAX_ARTIFACT_COUNT = 250_000
@@ -31,31 +31,11 @@ def _sha256_file(path: Path) -> str:
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        try:
-            Path(temporary).unlink()
-        except FileNotFoundError:
-            pass
+    atomic_write_bytes(path, (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode())
 
 
 def _read_json(path: Path) -> Any:
-    if path.is_symlink():
-        raise ValueError(f"control file may not be a symlink: {path}")
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    size = path.stat().st_size
-    if size > _MAX_CONTROL_FILE_BYTES:
-        raise ValueError(f"control file exceeds {_MAX_CONTROL_FILE_BYTES} bytes: {path}")
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(read_bounded_regular_file(path, max_bytes=_MAX_CONTROL_FILE_BYTES))
 
 
 @dataclass(frozen=True)
@@ -216,6 +196,8 @@ class AuthorityProductPublisher(_AuthorityProductBase):
             )
 
         self._validate_control_statuses(controls, findings, blockers)
+        if blockers:
+            return AuthorityProductReport(status="blocked", data_root=str(self.data_root), findings=findings, blockers=blockers)
         source_rows = controls["source_manifest"] if isinstance(controls["source_manifest"], list) else []
         if not source_rows:
             blockers.append("authority_source_manifest_empty")
@@ -344,7 +326,7 @@ class AuthorityProductPublisher(_AuthorityProductBase):
         if final_build_dir.exists():
             try:
                 existing = _read_json(manifest_path)
-                if str(existing.get("build_fingerprint")) != fingerprint:
+                if not isinstance(existing, dict) or str(existing.get("build_fingerprint")) != fingerprint:
                     raise ValueError("existing immutable build has a different fingerprint")
                 materialized_sources = list(existing.get("source_snapshots") or [])
                 materialized_artifacts = list(existing.get("artifacts") or [])
@@ -423,8 +405,8 @@ class AuthorityProductPublisher(_AuthorityProductBase):
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
         manifest_hash = _sha256_file(manifest_path) if manifest_path.exists() else ""
-        if not blockers and manifest_path.exists():
-            verification = AuthorityProductVerifier(data_root=self.data_root).verify(build_id=build_id)
+        if not blockers:
+            verification = AuthorityProductVerifier(data_root=self.data_root, repo_root=self.repo_root).verify(build_id=build_id)
             if verification.status != "pass":
                 blockers.append("authority_build_self_verification_failed")
                 findings.extend(verification.findings)
@@ -438,7 +420,10 @@ class AuthorityProductPublisher(_AuthorityProductBase):
                     "manifest_sha256": manifest_hash,
                     "activated_at": datetime.now(timezone.utc).isoformat(),
                 }
-                _atomic_write_json(self.active_pointer, pointer)
+                with exclusive_file_lock(self.product_root / ".activation.lock"):
+                    if not manifest_hash or _sha256_file(manifest_path) != manifest_hash:
+                        raise ValueError("authority_product_changed_before_activation")
+                    _atomic_write_json(self.active_pointer, pointer)
             except (OSError, ValueError) as exc:
                 blockers.append("authority_activation_failed")
                 findings.append(AuthorityProductFinding("authority_activation_failed", str(exc), str(self.active_pointer)))
@@ -531,9 +516,14 @@ class AuthorityProductVerifier(_AuthorityProductBase):
 
         if build_id is None:
             try:
-                pointer = _read_json(self.active_pointer)
+                pointer = _read_json(self._safe_data_path(self.active_pointer))
+                if not isinstance(pointer, dict):
+                    raise ValueError("authority_pointer_not_object")
                 build_id = str(pointer.get("build_id") or "")
                 raw_manifest = str(pointer.get("manifest_relative_path") or "")
+                if (len(build_id) != 24 or any(c not in "0123456789abcdef" for c in build_id)
+                        or raw_manifest != f"authority_product/builds/{build_id}/authority_product_manifest.json"):
+                    raise ValueError("authority_pointer_identity_invalid")
                 manifest_path = self._safe_data_path(raw_manifest)
                 actual_manifest_hash = _sha256_file(manifest_path)
                 if actual_manifest_hash != str(pointer.get("manifest_sha256") or ""):
@@ -556,7 +546,10 @@ class AuthorityProductVerifier(_AuthorityProductBase):
         manifest: dict[str, Any] = {}
         if manifest_path is not None and not blockers:
             try:
-                manifest = _read_json(manifest_path)
+                loaded = _read_json(self._safe_data_path(manifest_path))
+                if not isinstance(loaded, dict) or loaded.get("build_id") != build_id:
+                    raise ValueError("authority_manifest_identity_invalid")
+                manifest = loaded
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 blockers.append("authority_product_manifest_invalid")
                 findings.append(AuthorityProductFinding("authority_product_manifest_invalid", str(exc), str(manifest_path)))
@@ -565,10 +558,28 @@ class AuthorityProductVerifier(_AuthorityProductBase):
         artifacts = manifest.get("artifacts") if isinstance(manifest.get("artifacts"), list) else []
         if len(sources) + len(artifacts) > _MAX_ARTIFACT_COUNT:
             blockers.append("authority_artifact_count_exceeded")
+        if (not sources or not artifacts or len(sources) != manifest.get("source_count")
+                or len(artifacts) != manifest.get("artifact_count")):
+            blockers.append("authority_product_inventory_mismatch")
 
         fingerprint_input = manifest.get("fingerprint_input")
         if isinstance(fingerprint_input, dict):
             fingerprint = hashlib.sha256(_canonical_json(fingerprint_input)).hexdigest()
+            # An immutable input fingerprint only identifies this build when
+            # its *materialized* inventory still matches the recorded inputs.
+            source_inputs = [
+                {"source_id": row.get("source_id"), "sha256": row.get("sha256")}
+                for row in sources if isinstance(row, dict)
+            ]
+            artifact_inputs = [
+                {"relative_path": row.get("source_relative_path"), "sha256": row.get("sha256")}
+                for row in artifacts if isinstance(row, dict)
+            ]
+            if fingerprint_input != {
+                "schema_version": manifest.get("schema_version"), "product_version": manifest.get("product_version"),
+                "sources": source_inputs, "artifacts": artifact_inputs,
+            }:
+                blockers.append("authority_product_inventory_mismatch")
             if fingerprint != str(manifest.get("build_fingerprint") or "") or fingerprint[:24] != str(build_id or ""):
                 blockers.append("authority_build_fingerprint_mismatch")
                 findings.append(
@@ -615,7 +626,7 @@ class AuthorityProductVerifier(_AuthorityProductBase):
                     raise FileNotFoundError(path)
                 actual_size = path.stat().st_size
                 actual_hash = _sha256_file(path)
-                if actual_size != int(row.get("size") or -1):
+                if type(row.get("size")) is not int or actual_size != row["size"]:
                     blockers.append("authority_product_size_mismatch")
                     findings.append(
                         AuthorityProductFinding(

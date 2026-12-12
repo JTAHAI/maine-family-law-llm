@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import re
 import socket
 import time
 import urllib.error
@@ -23,6 +24,12 @@ _FEDERAL_HOSTS = frozenset({"uscode.house.gov", "ecfr.gov", "www.ecfr.gov"})
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _MAX_REDIRECTS = 5
 _ROBOTS_MAX_BYTES = 512 * 1024
+_HTML_ERROR = re.compile(
+    rb"<(?:title|h1|body|html)\b[^>]*>\s*(?:error\b|(?:40[13489]|429|50[0-4])\b|"
+    rb"access denied|forbidden|(?:page )?not found|service unavailable|bad gateway|"
+    rb"internal server error|just a moment\.{3})",
+    re.IGNORECASE,
+)
 
 
 class _FetchPolicyError(ValueError):
@@ -227,10 +234,12 @@ class OfficialSourceFetcher:
         try:
             response, _ = self._open_chain(robots_url, hosts, accept="text/plain")
             with response:
-                body, _, truncated = self._read_response_body(response, cap=_ROBOTS_MAX_BYTES)
+                body, _, truncated = self._read_response_body(response, cap=min(self.max_response_bytes, _ROBOTS_MAX_BYTES))
                 if truncated:
                     raise _FetchPolicyError("robots_response_too_large")
-                parser.parse(body.decode("utf-8", errors="replace").splitlines())
+                if body and not self._content_type_matches("text/plain", response.headers.get("Content-Type"), body):
+                    raise _FetchPolicyError("robots_content_type_mismatch")
+                parser.parse(body.decode("utf-8-sig", errors="replace").splitlines())
         except urllib.error.HTTPError as exc:
             allowed_to_fetch_robots = exc.code in {404, 410}
             parser.allow_all = allowed_to_fetch_robots
@@ -249,11 +258,19 @@ class OfficialSourceFetcher:
             exc.close()
             raise
 
-    def _open_chain(self, url: str, hosts: frozenset[str], *, accept: str):
+    def _open_chain(self, url: str, hosts: frozenset[str], *, accept: str, target: SourceTarget | None = None):
         visited = {url}
         redirects = []
         for _ in range(_MAX_REDIRECTS + 1):
             _validate_destination(url, hosts)
+            # Only the robots fetch itself is exempt from checking robots.
+            # A redirect can change both the applicable host and path.
+            if target is not None and self.respect_robots_txt:
+                entry = self._robots_entry(url, hosts)
+                if not entry.allowed_to_fetch_robots or not entry.parser.can_fetch(self.user_agent, url):
+                    raise OfficialSourceFetchError(
+                        target=target, code="robots_disallow", message=f"robots.txt disallows fetching {url}"
+                    )
             self._rate_limit()
             self._last_fetch_monotonic = time.monotonic()
             response = self._open(self._request(url, accept=accept))
@@ -276,18 +293,6 @@ class OfficialSourceFetcher:
             redirects.append(url)
         raise _FetchPolicyError("source_redirect_limit")
 
-    def _check_robots(self, target: SourceTarget, hosts: frozenset[str]) -> None:
-        if not self.respect_robots_txt:
-            return
-        entry = self._robots_entry(target.url, hosts)
-        if not entry.allowed_to_fetch_robots or not entry.parser.can_fetch(self.user_agent, target.url):
-            raise OfficialSourceFetchError(
-                target=target,
-                code="robots_disallow",
-                message=f"robots.txt disallows fetching {target.url}",
-            )
-
-
     @staticmethod
     def _content_type_matches(expected: str | None, actual: str | None, content: bytes) -> bool:
         """Return whether a response matches the target's expected content type.
@@ -298,10 +303,14 @@ class OfficialSourceFetcher:
         """
         expected_norm = (expected or "").split(";", 1)[0].strip().lower()
         actual_norm = (actual or "").split(";", 1)[0].strip().lower()
+        if not content.strip() or _HTML_ERROR.search(content[:16384]):
+            return False
+        if expected_norm == "application/pdf":
+            return actual_norm in {"application/pdf", "application/octet-stream"} and bool(re.match(rb"%PDF-\d\.\d", content))
         if not expected_norm or expected_norm == "*/*":
             return True
-        if expected_norm == "application/pdf":
-            return content.startswith(b"%PDF-")
+        if expected_norm == "text/plain":
+            return actual_norm == "text/plain" and not content[:512].lstrip(b"\xef\xbb\xbf \t\r\n").startswith((b"<", b"%PDF-"))
         if expected_norm == "text/html":
             prefix = content[:512].lstrip().lower()
             return actual_norm in {"text/html", "application/xhtml+xml", "text/plain"} and (
@@ -319,7 +328,6 @@ class OfficialSourceFetcher:
             _validate_destination(target.url, hosts)
         except _FetchPolicyError as exc:
             raise OfficialSourceFetchError(target=target, code=exc.code, message=exc.code) from None
-        self._check_robots(target, hosts)
         attempts: list[FetchAttempt] = []
         last_message = "fetch not attempted"
         for attempt_number in range(1, self.max_retries + 2):
@@ -328,12 +336,13 @@ class OfficialSourceFetcher:
                 response, redirects = self._open_chain(
                     target.url, hosts,
                     accept=target.expected_content_type or "*/*",
+                    target=target,
                 )
                 with response:
                     content, byte_count, truncated = self._read_response_body(response)
                     content_type = response.headers.get("Content-Type")
-                    mime_is_pdf = (target.expected_content_type or "").split(";", 1)[0].strip().lower() == "application/pdf"
-                    if not truncated and (self.strict_content_type or mime_is_pdf) and not self._content_type_matches(
+                    mime = (target.expected_content_type or "").split(";", 1)[0].strip().lower()
+                    if not truncated and (self.strict_content_type or mime in {"application/pdf", "text/html", "text/plain"}) and not self._content_type_matches(
                         target.expected_content_type, content_type, content
                     ):
                         elapsed = time.monotonic() - started
@@ -459,6 +468,8 @@ class OfficialSourceFetcher:
             if time.monotonic() >= deadline:
                 raise TimeoutError("official_source_body_timeout")
             chunk = read(min(1024 * 1024, remaining + 1))
+            if time.monotonic() >= deadline:
+                raise TimeoutError("official_source_body_timeout")
             if not chunk:
                 break
             byte_count += len(chunk)
