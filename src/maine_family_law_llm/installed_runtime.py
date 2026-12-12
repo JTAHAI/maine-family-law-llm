@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from urllib.parse import unquote
+from zipfile import ZipFile
+from defusedxml import ElementTree
 from typing import Any
 
-from .version import APP_EXECUTABLE_NAME
+from .version import APP_EXECUTABLE_NAME, PACKAGE_VERSION
 
 
 def run_package_query(command: str, package_name: str) -> subprocess.CompletedProcess | None:
@@ -36,7 +40,8 @@ DEFAULT_PACKAGE_NAME = "TAHAIWebServices.MaineFamilyLawLLM"
 def query_package_registration(package_name: str = DEFAULT_PACKAGE_NAME) -> dict[str, str]:
     command = (
         "$pkg = Get-AppxPackage -Name $env:FAMILY_LAW_PACKAGE_QUERY -ErrorAction SilentlyContinue | "
-        "Select-Object -First 1 PackageFullName,InstallLocation,@{Name='Version';Expression={[string]$_.Version}}; "
+        "Select-Object -First 1 PackageFullName,InstallLocation,Publisher,"
+        "@{Name='SignatureKind';Expression={[string]$_.SignatureKind}},@{Name='Version';Expression={[string]$_.Version}}; "
         "if ($pkg) { $pkg | ConvertTo-Json -Compress }"
     )
     completed = run_package_query(command, package_name)
@@ -53,7 +58,7 @@ def query_package_registration(package_name: str = DEFAULT_PACKAGE_NAME) -> dict
         return {}
     if not payload["PackageFullName"].casefold().startswith(package_name.casefold() + "_"):
         return {}
-    return {key: payload[key] for key in fields}
+    return {key: payload[key] for key in (*fields, "Publisher", "SignatureKind") if isinstance(payload.get(key), str)}
 
 
 @dataclass(frozen=True)
@@ -68,6 +73,51 @@ class InstalledRuntimeResolution:
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def require_installed_candidate(msix: Path, digest: str, *, isolated: bool) -> InstalledRuntimeResolution:
+    """Bind a disposable Windows registration to a pinned archive, never to dist/runtime."""
+    if not isolated:
+        raise ValueError("isolated registration required")
+    runtime = resolve_installed_runtime_executable()
+    if not runtime or not runtime.available or runtime.source != "appx_package":
+        raise ValueError("installed registration required")
+    registration = query_package_registration()
+    root = Path(runtime.install_location).resolve(strict=True)
+    if (runtime.version != PACKAGE_VERSION or registration.get("Version") != runtime.version
+            or registration.get("PackageFullName") != runtime.package_full_name
+            or registration.get("InstallLocation") != runtime.install_location
+            or not registration.get("Publisher") or registration.get("SignatureKind") not in {"Store", "Developer", "Enterprise"}
+            or Path(runtime.executable_path).resolve(strict=True) != root / APP_EXECUTABLE_NAME):
+        raise ValueError("installed registration mismatch")
+    with msix.open("rb") as handle:
+        if hashlib.file_digest(handle, "sha256").hexdigest() != digest.lower():
+            raise ValueError("MSIX digest mismatch")
+        handle.seek(0)
+        with ZipFile(handle) as archive:
+            identity = ElementTree.fromstring(archive.read("AppxManifest.xml")).find("{*}Identity")
+            if (identity is None or identity.get("Name") != DEFAULT_PACKAGE_NAME
+                    or identity.get("Version") != PACKAGE_VERSION or identity.get("ProcessorArchitecture") != "x64"
+                    or identity.get("Publisher") != registration["Publisher"]):
+                raise ValueError("MSIX identity mismatch")
+            seen = set()
+            for entry in archive.infolist():
+                if entry.is_dir() or entry.filename in {"AppxSignature.p7x", "AppxBlockMap.xml", "[Content_Types].xml",
+                                                         "AppxMetadata/CodeIntegrity.cat"}:
+                    continue
+                name = PureWindowsPath(unquote(entry.filename))
+                if (name.anchor or ".." in name.parts or ":" in str(name) or name in seen):
+                    raise ValueError("invalid MSIX payload path")
+                seen.add(name)
+                file = root.joinpath(*name.parts)
+                if not file.is_file() or file.resolve() != file or file.stat().st_size != entry.file_size:
+                    raise ValueError("installed payload missing or changed")
+                with archive.open(entry) as packed, file.open("rb") as installed:
+                    if hashlib.file_digest(packed, "sha256").digest() != hashlib.file_digest(installed, "sha256").digest():
+                        raise ValueError("installed payload mismatch")
+            if PureWindowsPath(APP_EXECUTABLE_NAME) not in seen:
+                raise ValueError("missing executable in payload")
+    return runtime
 
 
 def _fallback_runtime_executable(fallback_runtime_root: Path | None = None) -> Path | None:

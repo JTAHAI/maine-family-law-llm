@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import http.cookiejar
+import io
 import json
 import os
+import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -10,6 +14,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -24,7 +29,7 @@ from maine_family_law_llm.api import load_case_search_records
 from maine_family_law_llm.installed_runtime import (
     DEFAULT_PACKAGE_NAME,
     query_package_registration as _package_registration,
-    resolve_installed_runtime_executable,
+    require_installed_candidate,
     run_package_query,
 )
 from maine_family_law_llm.version import APP_DISPLAY_NAME, APP_EXECUTABLE_NAME, PACKAGE_VERSION
@@ -53,14 +58,34 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _request_json(method: str, url: str, payload: dict[str, Any] | None = None, *, timeout: int = 120) -> dict[str, Any]:
+_client = ContextVar("lifecycle_client")
+
+
+def _connect_desktop(port: int, case_root: Path, instance: str) -> str:
+    url = f"http://127.0.0.1:{port}"
+    jar = http.cookiejar.CookieJar()
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar))
+    with client.open(url + "/api/health", timeout=10) as response:
+        if response.headers.get("X-MFL-Service-Instance") != instance:
+            raise RuntimeError("unexpected service instance")
+    with client.open(url + "/workbench", timeout=20) as page:
+        if not jar or b'data-production-ui="workbench"' not in page.read():
+            raise RuntimeError("workbench grant unavailable")
+    matter = hashlib.sha256(str(case_root.resolve()).encode()).hexdigest()[:16]
+    client.addheaders = [("X-User-Role", "reviewer"), ("X-Tenant-Id", "local-desktop"),
+                         ("X-MFLL-Client-Session", secrets.token_hex(32)), ("X-MFLL-Matter-Id", matter)]
+    _client.set(client)
+    return matter
+
+
+def _request_json(method: str, url: str, payload: dict[str, Any] | None = None, *, timeout: int = 700) -> dict[str, Any]:
     body = None
     headers = {"Accept": "application/json"}
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=body, method=method.upper(), headers=headers)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _client.get().open(request, timeout=timeout) as response:
         raw = response.read().decode("utf-8")
         return json.loads(raw) if raw else {}
 
@@ -72,8 +97,25 @@ def _request_bytes(method: str, url: str, payload: dict[str, Any] | None = None,
         body = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     request = urllib.request.Request(url, data=body, method=method.upper(), headers=headers)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with _client.get().open(request, timeout=timeout) as response:
+        if response.headers.get("X-MFLL-Export-Review-State") != "review_required_not_filing_ready":
+            raise ValueError("unverified working copy")
         return response.read(), response.headers.get_content_type()
+
+
+def _export_working_copy(base_url, document_id):
+    from docx import Document
+
+    session = _request_json("POST", f"{base_url}/api/document-workspace/documents/{document_id}/export-sessions?format=docx")
+    path = session.get("download_url", "")
+    if (not re.fullmatch(r"/api/document-workspace/exports/[a-f0-9]{64}", path)
+            or session.get("review_required") is not True or session.get("filing_ready") is not False):
+        raise ValueError("invalid export session")
+    data, _ = _request_bytes("GET", base_url + path)
+    text = "\n".join(p.text for p in Document(io.BytesIO(data)).paragraphs).strip()
+    if not text:
+        raise ValueError("empty working copy")
+    return data, hashlib.sha256(text.encode()).hexdigest()
 
 
 def _wait_for_health(port: int, *, timeout_s: int = 180) -> dict[str, Any]:
@@ -82,37 +124,51 @@ def _wait_for_health(port: int, *, timeout_s: int = 180) -> dict[str, Any]:
     last_error = "not_started"
     while time.time() < deadline:
         try:
-            return _request_json("GET", url, timeout=10)
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=10) as response:
+                return json.loads(response.read().decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
             last_error = f"{type(exc).__name__}: {exc}"
             time.sleep(1.25)
     raise TimeoutError(f"Timed out waiting for local API health: {last_error}")
 
 
-def _start_local_api_server(executable: Path, *, localappdata: Path, repo_root: Path, port: int) -> subprocess.Popen[str]:
-    env = os.environ.copy()
+def _profile_environment(localappdata: Path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("MFL_", "MAINE_", "PYTHONPATH", "PYTHONHOME"))}
+    localappdata.mkdir(parents=True, exist_ok=True)
     env["LOCALAPPDATA"] = str(localappdata)
+    env["APPDATA"] = str(localappdata)
+    env["TEMP"] = env["TMP"] = env["TMPDIR"] = str(localappdata)
     env["MFL_RUNTIME_MODE"] = "store"
-    env["MFL_PROJECT_ROOT"] = str(repo_root)
+    env["MFL_LOCAL_API_INSTANCE_ID"] = secrets.token_hex(32)
+    env["MFL_AUTHORITY_DATA_ROOT"] = str(localappdata / "fictional-authority")
+    env["MFL_VAULT_KEY_ROOT"] = str(localappdata / "vault")
+    env["MFL_RUNTIME_STATE_ROOT"] = str(localappdata / "state")
+    env["MFL_IDEMPOTENCY_STATE_ROOT"] = str(localappdata / "idempotency")
     env["MAINE_FAMILY_LAW_DATA_ROOT"] = str(localappdata / "MaineFamilyLawLLM" / "runtime_data" / "store")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPYCACHEPREFIX"] = str(localappdata / "pycache")
-    return subprocess.Popen(
+    return env
+
+
+def _start_local_api_server(executable: Path, *, localappdata: Path, repo_root: Path, port: int) -> subprocess.Popen[str]:
+    env = _profile_environment(localappdata)
+    server = subprocess.Popen(
         [str(executable), "--serve-local-api", "--port", str(port)],
         cwd=str(executable.parent),
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+    server.qa_instance = env["MFL_LOCAL_API_INSTANCE_ID"]
+    return server
 
 
 def _terminate_process(process: subprocess.Popen[str]) -> None:
-    try:
-        process.terminate()
-        process.wait(timeout=30)
-    except Exception:
-        process.kill()
+    from legal.security.parser_sandbox import stop_owned_process
+    stop_owned_process(process)
 
 
 def _status_text(value: Any) -> str:
@@ -297,31 +353,35 @@ def _build_prior_profile_fixtures(case_root: Path, localappdata: Path) -> dict[s
     }
 
 
-def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) -> dict[str, Any]:
-    workspace_root = Path(tempfile.mkdtemp(prefix="mfl-install-lifecycle-")).resolve()
+def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path, *,
+                                        msix: Path, digest: str, isolated: bool) -> dict[str, Any]:
+    runtime = require_installed_candidate(msix, digest, isolated=isolated)
+    evidence_root.mkdir(parents=True, exist_ok=True)
+    if any((evidence_root / name).exists() for name in ("install-lifecycle-qualification.json",
+                                                        "migration-qualification.json", "recovery-qualification.json")):
+        raise ValueError("existing lifecycle evidence must not be overwritten")
+    with tempfile.TemporaryDirectory(prefix="mfl-install-", dir=evidence_root) as temporary:
+        token = _client.set(None)
+        try:
+            return _exercise_registration(repo_root, evidence_root, Path(temporary).resolve(), runtime, msix, digest.lower())
+        finally:
+            _client.reset(token)
+
+
+def _exercise_registration(repo_root, evidence_root, workspace_root, package_resolution, msix, package_sha256):
     localappdata = workspace_root / "localappdata"
     case_root = workspace_root / "synthetic-case"
     case_result = create_sample_case_build(repo_root, output_root=case_root, case_name="Synthetic Qualification Matter")
     case_root = case_result.case_root
-    package_resolution = resolve_installed_runtime_executable()
     package_path = Path(package_resolution.executable_path)
-    package_sha256 = sha256_file(package_path) if package_path.is_file() else ""
-    workflow_runtime_path = repo_root / "dist" / "store" / "runtime" / APP_EXECUTABLE_NAME
-    if not workflow_runtime_path.is_file():
-        workflow_runtime_path = package_path
+    workflow_runtime_path = package_path
     installed = _package_registration(DEFAULT_PACKAGE_NAME)
     start_menu = _start_menu_entries(DEFAULT_PACKAGE_NAME)
     port = _free_port()
 
     smoke_json = workspace_root / "smoke" / "store-smoke.json"
     smoke_json.parent.mkdir(parents=True, exist_ok=True)
-    smoke_env = os.environ.copy()
-    smoke_env["LOCALAPPDATA"] = str(localappdata)
-    smoke_env["MFL_RUNTIME_MODE"] = "store"
-    smoke_env["MFL_PROJECT_ROOT"] = str(repo_root)
-    smoke_env["MAINE_FAMILY_LAW_DATA_ROOT"] = str(localappdata / "MaineFamilyLawLLM" / "runtime_data" / "store")
-    smoke_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    smoke_env["PYTHONPYCACHEPREFIX"] = str(workspace_root / "pycache")
+    smoke_env = _profile_environment(localappdata)
     smoke = subprocess.run(
         [str(package_path), "--smoke-test", "--smoke-json", str(smoke_json)],
         cwd=str(package_path.parent),
@@ -334,8 +394,6 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
     smoke_payload = json.loads(smoke_json.read_text(encoding="utf-8")) if smoke_json.is_file() else {}
 
     recovery_case_root = workspace_root / "recovery-snapshot"
-    if recovery_case_root.exists():
-        shutil.rmtree(recovery_case_root)
     shutil.copytree(case_root, recovery_case_root)
 
     server = _start_local_api_server(workflow_runtime_path, localappdata=localappdata, repo_root=repo_root, port=port)
@@ -345,6 +403,7 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
     migration_report: dict[str, Any] = {}
     try:
         _wait_for_health(port)
+        matter_id = _connect_desktop(port, case_root, server.qa_instance)
         base_url = f"http://127.0.0.1:{port}"
         _request_json("GET", f"{base_url}/api/version")
         _request_json("POST", f"{base_url}/api/activate-corpus", {"case_root": str(case_root)})
@@ -405,8 +464,9 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
         document_id = str((import_result.get("document") or {}).get("document_id") or "")
         export_path = workspace_root / "exports" / "imported-synthetic-record.docx"
         export_path.parent.mkdir(parents=True, exist_ok=True)
+        text_digest = ""
         if document_id:
-            exported, _media_type = _request_bytes("GET", f"{base_url}/api/document-workspace/documents/{document_id}/export?format=docx")
+            exported, text_digest = _export_working_copy(base_url, document_id)
             export_path.write_bytes(exported)
         draft_result = _request_json(
             "POST",
@@ -415,7 +475,7 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
         )
         evidence_packet = _request_json(
             "POST",
-            f"{base_url}/api/matters/synthetic-matter-001/evidence-packet",
+            f"{base_url}/api/matters/{matter_id}/evidence-packet",
             {"selected_record_ids": [record_id] if record_id else [], "variant": "metadata_only", "approved": True, "note": "Synthetic export"},
         )
         workspace_document = _request_json("GET", f"{base_url}/api/document-workspace/documents/{document_id}") if document_id else {}
@@ -459,7 +519,7 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
 
         restart_manifest_before = {
             "record_id": record_id,
-            "source_token": source_token,
+            "export_text_sha256": text_digest,
             "document_id": document_id,
             "document_revision": str((workspace_document.get("document") or {}).get("current_revision_id") or ""),
             "export_sha256": sha256_file(export_path) if export_path.is_file() else "",
@@ -469,19 +529,24 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
         _terminate_process(server)
         server = _start_local_api_server(workflow_runtime_path, localappdata=localappdata, repo_root=repo_root, port=port)
         _wait_for_health(port)
+        _connect_desktop(port, case_root, server.qa_instance)
         _request_json("GET", f"{base_url}/api/corpus-inventory")
         restart_document = _request_json("GET", f"{base_url}/api/document-workspace/documents/{document_id}") if document_id else {}
+        reopened, reopened_digest = _export_working_copy(base_url, document_id) if document_id else (b"", "")
         restart_manifest_after = {
             "inventory_record_count": len(records),
             "document_revision": str((restart_document.get("document") or {}).get("current_revision_id") or ""),
-            "export_sha256": sha256_file(export_path) if export_path.is_file() else "",
+            "export_sha256": hashlib.sha256(reopened).hexdigest() if reopened else "",
+            "export_text_sha256": reopened_digest,
         }
+        same_revision = bool(restart_manifest_before["document_revision"]) and (
+            restart_manifest_before["document_revision"] == restart_manifest_after["document_revision"])
         restart_report = {
-            "status": "pass" if restart_manifest_before["document_revision"] == restart_manifest_after["document_revision"] and restart_manifest_before["export_sha256"] == restart_manifest_after["export_sha256"] else "blocked",
+            "status": "pass" if same_revision and text_digest and text_digest == reopened_digest else "blocked",
             "hashes_match": restart_manifest_before["export_sha256"] == restart_manifest_after["export_sha256"],
-            "revision_matches": restart_manifest_before["document_revision"] == restart_manifest_after["document_revision"],
+            "revision_matches": same_revision,
             "artifact_links_preserved": bool(document_id and restart_document),
-            "duplicate_artifacts_created": len({restart_manifest_before["record_sha256"], restart_manifest_after["export_sha256"]}) == 2,
+            "duplicate_artifacts_created": None,
             "restart_manifest_before": restart_manifest_before,
             "restart_manifest_after": restart_manifest_after,
         }
@@ -491,7 +556,7 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
             prior_profile,
             package_version=PACKAGE_VERSION,
             package_sha256=package_sha256,
-            package_path=str(package_path),
+            package_path=str(msix),
         )
         migration_report.update(
             {
@@ -519,6 +584,7 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
                 _terminate_process(server)
                 server = _start_local_api_server(workflow_runtime_path, localappdata=localappdata, repo_root=repo_root, port=port)
                 _wait_for_health(port)
+                _connect_desktop(port, case_root, server.qa_instance)
                 ocr_status_after = _request_json("GET", f"{base_url}/api/corpus-ocr/status")
                 interrupted_ocr = {
                     "status": "pass" if str(ocr_status_after.get("status") or "").lower() in {"idle", "ready", "blocked", "complete"} else "blocked",
@@ -545,8 +611,8 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
             "backup_restore": backup_report,
             "reboot_recovery": reboot_report,
             "originals_intact": backup_report.get("original_matter_modified") is False,
-            "temporary_files_cleaned": True,
-            "retry_did_not_duplicate_artifacts": True,
+            "temporary_files_cleaned": None,
+            "retry_did_not_duplicate_artifacts": None,
         }
 
         workflow = {
@@ -560,9 +626,10 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
                 "sha256": package_sha256,
                 "start_menu_entries": start_menu,
                 "registered": bool(installed),
-                "installed_from_store": package_resolution.source == "appx_package",
+                "installed_from_store": installed.get("SignatureKind") == "Store",
+                "executable_sha256": sha256_file(package_path),
                 "workflow_runtime_path": str(workflow_runtime_path),
-                "workflow_runtime_source": "dist_store_runtime" if workflow_runtime_path == repo_root / "dist" / "store" / "runtime" / APP_EXECUTABLE_NAME else package_resolution.source,
+                "workflow_runtime_source": package_resolution.source,
             },
             "test_environment": {
                 "workspace_root": str(workspace_root),
@@ -581,7 +648,9 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
                 },
             },
             "clean_install": {
-                "status": "pass" if smoke.returncode == 0 and bool(installed) else "blocked",
+                "status": "not_executed",
+                "executed": False,
+                "registered_runtime_smoke": "pass" if smoke.returncode == 0 and bool(installed) else "blocked",
                 "registered": bool(installed),
                 "start_menu_entry_present": bool(start_menu),
                 "admin_required": False,
@@ -589,7 +658,7 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
                 "local_api_healthy": bool(smoke_payload.get("api_health_result")),
                 "no_first_run_download": bool(smoke_payload.get("external_data_boundary_verification")),
                 "no_runtime_error": smoke.returncode == 0,
-                "notes": "The current Store package was already installed, so this slice verified the registered package cleanly instead of performing a destructive reinstall.",
+                "notes": "This is an existing isolated registration; clean install was not performed by this probe.",
             },
             "first_launch": {
                 "status": "pass" if smoke.returncode == 0 and smoke_payload.get("api_health_result") is True else "blocked",
@@ -645,7 +714,7 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
             },
             "restart": restart_report,
             "upgrade": {
-                "status": "pass" if migration_report.get("migration_passed") else "blocked",
+                "status": "not_executed",
                 "executed": False,
                 "migration_fixture": migration_report,
                 "previous_package_available": False,
@@ -656,7 +725,7 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
                 "executed": False,
                 "reason": "The user explicitly forbade touching the real Store installation and no isolated AppX registration environment was available.",
                 "synthetic_profile_reset": {
-                    "status": "pass",
+                    "status": "not_executed",
                     "profile_backup_root": str(workspace_root / "profile-backup"),
                     "profile_reset_root": str(workspace_root / "profile-reset"),
                 },
@@ -668,7 +737,7 @@ def run_install_lifecycle_qualification(repo_root: Path, evidence_root: Path) ->
                 "workspace_export_sha256": sha256_file(export_path) if export_path.is_file() else "",
             },
             "warnings": [
-                "installed Store package was reused instead of being reinstalled",
+                "isolated registration was reused instead of being reinstalled",
                 "actual AppX uninstall/reinstall was not executed to avoid touching the user's Store installation",
                 "actual upgrade from an earlier MSIX was not executed because no isolated prior package was available",
             ],

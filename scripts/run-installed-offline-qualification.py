@@ -35,7 +35,7 @@ from pypdf import PdfReader
 from maine_family_law_llm.installed_runtime import (
     DEFAULT_PACKAGE_NAME,
     InstalledRuntimeResolution,
-    resolve_installed_runtime_executable,
+    require_installed_candidate,
 )
 from maine_family_law_llm.local_only_boundary import LocalOnlyNetworkBlocked, local_only_network_boundary
 
@@ -198,6 +198,27 @@ def ocr_completed(result: dict[str, Any], pdf_text: str, sidecar: bytes) -> bool
         and phrase in " ".join(pdf_text.lower().split())
         and phrase in " ".join(sidecar.decode("utf-8", errors="replace").lower().split())
     )
+
+
+def privacy_verified(review: dict[str, Any], original: str) -> bool:
+    expected = "jane.example@example.com"
+    start = original.find(expected)
+    return (start >= 0 and review.get("presidio_status") == "pass"
+            and review.get("review_required") is True
+            and any(hit.get("entity_type") == "EMAIL_ADDRESS" and "presidio" in hit.get("detectors", [])
+                    and hit.get("start") == start and hit.get("end") == start + len(expected)
+                    for hit in review.get("findings", [])))
+
+
+def docling_verified(result: dict[str, Any], pages: dict[int, str]) -> bool:
+    document = result.get("structured_document") or {}
+    return (result.get("selected_extractor") == "docling" and result.get("review_required") is True
+            and document.get("docling", {}).get("status") == "pass"
+            and bool(pages) and all(any(
+                (not page or block.get("page_number") == page)
+                and block.get("metadata", {}).get("extractor") == "docling"
+                and text.casefold() in " ".join(block.get("text", "").casefold().split())
+                for block in document.get("blocks", [])) for page, text in pages.items()))
 
 
 def create_docx(path: Path) -> None:
@@ -551,6 +572,7 @@ def start_runtime(
     localappdata: Path,
     authority_data_root: Path | None = None,
     transfer_root: Path | None = None,
+    source: bool = False,
 ) -> subprocess.Popen[str]:
     """Start an isolated frozen runtime.
 
@@ -562,6 +584,12 @@ def start_runtime(
     """
 
     environment = os.environ.copy()
+    localappdata.mkdir(parents=True, exist_ok=True)
+    for key in ("MFL_CASE_LIBRARY_PATH", "MFL_PROJECT_ROOT", "MFL_RUNTIME_ROOT"):
+        environment.pop(key, None)
+    if not source:
+        for key in ("PYTHONPATH", "PYTHONHOME", "MFL_DOCLING_ARTIFACTS_PATH", "MFL_LOCAL_TESSERACT", "TESSDATA_PREFIX"):
+            environment.pop(key, None)
     environment.pop("MAINE_MATTER_STORE_KEY", None)
     for key in list(environment):
         if key.startswith("MFL_FAST_INTERCHANGE_") or key == "MAINE_FAST_INTERCHANGE_WORKER_TOKEN":
@@ -570,6 +598,10 @@ def start_runtime(
     environment.update(
         {
             "LOCALAPPDATA": str(localappdata),
+            "APPDATA": str(localappdata),
+            "TEMP": str(localappdata),
+            "TMP": str(localappdata),
+            "TMPDIR": str(localappdata),
             "MAINE_FAMILY_LAW_DATA_ROOT": str(localappdata / "runtime"),
             "MFL_AUTHORITY_DATA_ROOT": str(authority_data_root or (localappdata / "empty-authority")),
             "MFL_RUNTIME_STATE_ROOT": str(localappdata / "state"),
@@ -594,9 +626,12 @@ def start_runtime(
             "TLD_EXTRACT_NO_FETCH": "1",
         }
     )
+    command = [str(executable)]
+    if source:
+        command.extend(["-B", str(ROOT / "app/store_entrypoint.py")])
     process = subprocess.Popen(
-        [str(executable), "--serve-local-api", "--port", str(port)],
-        cwd=str(executable.parent),
+        [*command, "--serve-local-api", "--port", str(port)],
+        cwd=str(ROOT if source else executable.parent),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -695,7 +730,7 @@ class RuntimeNetworkMonitor:
 
 def _runtime_resolution(explicit_executable: str) -> InstalledRuntimeResolution:
     if not explicit_executable:
-        return resolve_installed_runtime_executable()
+        raise SystemExit("Explicit frozen executable required.")
     executable = Path(explicit_executable).expanduser().resolve(strict=True)
     if not executable.is_file():
         raise SystemExit(f"Runtime executable is not a regular file: {executable}")
@@ -717,10 +752,22 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Qualify this exact frozen runtime instead of resolving an installed AppX package.",
     )
+    parser.add_argument("--source", action="store_true",
+                        help="Use this Python environment and checkout; never qualifies a packaged app.")
     parser.add_argument("--evidence-root", type=Path)
+    parser.add_argument("--isolated-registration", action="store_true",
+                        help="Confirm this is an authorized disposable Windows profile.")
+    parser.add_argument("--msix", type=Path)
+    parser.add_argument("--sha256")
+    parser.add_argument("--frozen-features-only", action="store_true",
+                        help="CI exit status only for the explicit frozen engine suite; never marks installation qualified.")
     parser.add_argument("--hold-seconds", type=int, default=0,
                         help="Keep this fictional runtime available for browser checks; stop with stop-probe in the evidence directory.")
     args = parser.parse_args(argv)
+    if args.frozen_features_only and not args.runtime_executable:
+        parser.error("Frozen feature checks require an explicit --runtime-executable.")
+    if args.source and args.runtime_executable:
+        parser.error("Choose source or frozen; do not mix execution levels.")
     if not 0 <= args.hold_seconds <= 3600:
         parser.error("hold-seconds must be between 0 and 3600")
     evidence_root = Path(
@@ -731,7 +778,19 @@ def main(argv: list[str] | None = None) -> int:
     if (evidence_root / "installed-offline-qualification.json").exists():
         raise SystemExit("Use a new evidence directory; existing qualification evidence is immutable.")
     REQUEST_EVENTS.clear()
-    resolution = _runtime_resolution(args.runtime_executable)
+    if (args.source or args.runtime_executable) and (args.isolated_registration or args.msix or args.sha256):
+        parser.error("Installed package identity cannot be attached to a source or unpacked run.")
+    if args.source:
+        resolution = InstalledRuntimeResolution(
+            package_name="", package_full_name="", install_location=str(ROOT), version="",
+            executable_path=sys.executable, source="source_checkout", available=True,
+        )
+    elif args.runtime_executable:
+        resolution = _runtime_resolution(args.runtime_executable)
+    else:
+        if not (args.isolated_registration and args.msix and args.sha256):
+            parser.error("Installed checks require --isolated-registration --msix and --sha256.")
+        resolution = require_installed_candidate(args.msix, args.sha256, isolated=True)
     if not resolution.executable_path:
         raise SystemExit("Unable to resolve an installed or bundled runtime executable.")
 
@@ -742,7 +801,9 @@ def main(argv: list[str] | None = None) -> int:
         "generated_at": utc_now(),
         "runtime_resolution": resolution.as_dict(),
         "runtime_sha256": sha256_file(Path(resolution.executable_path)),
-        "execution_level": "frozen_runtime_canonical_http",
+        "execution_level": ("source_canonical_http" if args.source else
+                            "installed_msix_canonical_http" if args.msix else "frozen_runtime_canonical_http"),
+        "package_sha256": args.sha256,
         "installed_msix": resolution.source == "appx_package",
         "fictional_only": True,
         "encryption_path": "isolated_production_managed_vault_no_environment_matter_key",
@@ -776,7 +837,11 @@ def main(argv: list[str] | None = None) -> int:
         and socket.getaddrinfo is original_getaddrinfo
     )
 
-    case_root = Path(tempfile.mkdtemp(prefix="mfl-installed-offline-qualification-")).resolve()
+    with tempfile.TemporaryDirectory(prefix="mfl-offline-", dir=evidence_root) as temporary:
+        return _exercise(args, resolution, evidence_root, Path(temporary).resolve(), port, base_url, summary)
+
+
+def _exercise(args, resolution, evidence_root, case_root, port, base_url, summary):
     records = build_case_fixture(case_root)
 
     isolated_localappdata = case_root / "localappdata"
@@ -784,6 +849,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(resolution.executable_path),
         port,
         localappdata=isolated_localappdata,
+        source=args.source,
     )
     network_monitor = RuntimeNetworkMonitor(process.pid)
     network_monitor.start()
@@ -971,13 +1037,20 @@ def main(argv: list[str] | None = None) -> int:
             "fallback_reason": "deterministic_baseline_selected"
             not in str(docx_parse_fallback.get("selection_reason") or ""),
             "docling_or_fallback": docx_parse.get("selected_extractor") not in {"docling", "deterministic_baseline"},
-            "docling_engine": docx_parse.get("selected_extractor") != "docling",
-            "privacy_worker": pii_privacy.get("privacy_review", {}).get("presidio_status") != "pass",
+            "docling_engine": not (docling_verified(docx_parse, {0: "Motion for Temporary Relief"})
+                                   and docling_verified(pdf_parse, {1: "changed schools", 2: "FICTIONAL PAGE TWO"})),
+            "privacy_worker": not privacy_verified(pii_privacy.get("privacy_review", {}),
+                                                    (case_root / "pii.txt").read_bytes().decode("utf-8")),
             "redacted_copy": pii_redacted_copy.get("status") != "pass"
             or pii_redacted_copy.get("review_required") is not True
             or not redacted_bytes or b"jane.example@example.com" in redacted_bytes,
             "redaction_receipt": redacted_receipt.get("artifact_type") != "redacted_copy",
-            "ocr_status": not ocr_completed(ocr_result, ocr_text, ocr_sidecar_bytes),
+            "ocr_status": not (ocr_completed(ocr_result, ocr_text, ocr_sidecar_bytes)
+                               and ocr_result.get("source_sha256") == scan_hash
+                               and ocr_result.get("source_page_count") == ocr_result.get("output_page_count") == 1
+                               and len(PdfReader(io.BytesIO(ocr_pdf_bytes)).pages) == 1
+                               and ocr_result.get("output_sha256") == hashlib.sha256(ocr_pdf_bytes).hexdigest()
+                               and ocr_result.get("sidecar_sha256") == hashlib.sha256(ocr_sidecar_bytes).hexdigest()),
             "original_immutable": ocr_result.get("original_modified") is not False,
             "original_hash_unchanged": sha256_file(scan_source) != scan_hash,
             "duplicate_detection": duplicates.get("exact_duplicate") is not True,
@@ -1020,11 +1093,8 @@ def main(argv: list[str] | None = None) -> int:
         if not summary["runtime_instance_verified"]:
             summary["blockers"].append("runtime_instance_not_verified")
             summary["feature_check_status"] = "blocked"
-        try:
-            process.terminate()
-            process.wait(timeout=30)
-        except Exception:
-            process.kill()
+        from legal.security.parser_sandbox import stop_owned_process
+        stop_owned_process(process)
 
     # TCP polling and dead proxies do not prove zero UDP/DNS/native requests.
     # A successful explicit frozen-runtime run is not an installed-package run.
@@ -1045,7 +1115,7 @@ def main(argv: list[str] | None = None) -> int:
         "\n".join(
             [
                 f"Runtime source: {summary['runtime_resolution']['source']}",
-                "Method: canonical frozen HTTP calls; driver-only socket guard and best-effort TCP observation, not OS network proof",
+                f"Method: {summary['execution_level']}; driver-only socket guard and best-effort TCP observation, not OS network proof",
                 f"Feature result: {summary['qualification_status']}",
                 f"Scoped API result: {summary['feature_check_status']}",
                 f"Network attempt: {summary['offline_boundary'].get('external_request')}",
@@ -1059,6 +1129,12 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps({"report": str(summary_path), "feature_check_status": summary["feature_check_status"],
                       "qualification_status": summary["qualification_status"],
                       "blockers": summary["blockers"]}, indent=2, sort_keys=True))
+    if args.frozen_features_only:
+        checks = summary["qualification_checks"]
+        passed = (resolution.source == "explicit_bundled_runtime"
+                  and summary["feature_check_status"] == "pass" and not summary["feature_blockers"]
+                  and len(checks) >= 26 and all(check.get("status") == "pass" for check in checks.values()))
+        return 0 if passed else 2
     return 0 if summary["qualification_status"] == "pass" else 2
 
 
