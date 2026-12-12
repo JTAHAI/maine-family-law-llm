@@ -163,9 +163,10 @@ def main(argv: list[str] | None = None) -> int:
         from .pdf_preview import render_worker
 
         return _write(render_worker(Path(args.input)), args.output)
-    path = Path(args.input).resolve()
+    path = Path(args.input)
     if path.is_symlink() or not path.is_file():
         return _write({"status": "blocked", "error": "input_not_regular_file"}, args.output)
+    path = path.resolve(strict=True)
     if path.stat().st_size > MAX_INPUT_BYTES:
         return _write({"status": "blocked", "error": "input_size_limit"}, args.output)
     return _write(_docling(path) if args.adapter == "docling" else _presidio(path), args.output)
