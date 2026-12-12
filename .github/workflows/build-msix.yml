@@ -51,6 +51,19 @@ jobs:
           python -m pytest -q tests/test_installed_offline_qualification_slice.py::test_exact_frozen_runtime_api_launches_and_serves_feature_status --basetemp=dist/ci/frozen-profile --junitxml=dist/ci/frozen-tests.xml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Exercise the shipped Edge workbench and reopen the pinned executable
+        shell: pwsh
+        run: |
+          $env:MFL_QA_FROZEN_RUNTIME_EXE = (Resolve-Path dist/store/runtime/MaineFamilyLawLLM.exe).Path
+          $env:MFL_QA_FROZEN_RUNTIME_SHA256 = (Get-FileHash -LiteralPath $env:MFL_QA_FROZEN_RUNTIME_EXE -Algorithm SHA256).Hash.ToLowerInvariant()
+          $env:MFL_DESKTOP_PROOF = "1"
+          $env:PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1"
+          npm install --prefix dist/ci/browser --cache dist/ci/cache/npm --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:MFL_PROOF_NODE_MODULES = (Resolve-Path dist/ci/browser/node_modules).Path
+          python -B -m pytest -q tests/test_local_review_browser.py --basetemp=dist/ci/edge-profile --junitxml=dist/ci/edge-tests.xml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Record qualification boundary
         shell: pwsh
         run: |
@@ -73,3 +86,4 @@ jobs:
           path: |
             dist/ci/targeted-tests.xml
             dist/ci/frozen-tests.xml
+            dist/ci/edge-tests.xml

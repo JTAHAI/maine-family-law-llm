@@ -810,14 +810,25 @@ def main(argv: list[str] | None = None) -> int:
         summary["feature_results"]["activate_corpus"] = activate
 
         request_json("POST", f"{base_url}/api/corpus-rebuild-index", {})
-        request_json("POST", f"{base_url}/api/corpus-ocr/start", {"approved": True, "language": "eng"})
-        ocr_deadline = time.monotonic() + 180
-        corpus_ocr = {}
-        while time.monotonic() < ocr_deadline:
-            corpus_ocr = request_json("GET", f"{base_url}/api/corpus-ocr/status")
-            if corpus_ocr.get("status") not in {"queued", "running"}:
-                break
-            time.sleep(1)
+        try:
+            corpus_ocr = request_json("POST", f"{base_url}/api/corpus-ocr/start", {"approved": True, "language": "eng"})
+        except urllib.error.HTTPError as exc:
+            if exc.code != 409:
+                raise
+            detail = json.loads(exc.read(32768)).get("detail")
+            if not isinstance(detail, dict) or detail.get("status") != "unavailable":
+                raise
+            # A missing engine is still a qualification failure. Continue collecting
+            # independent document, search and privacy results for the same binary.
+            corpus_ocr = {"status": "unavailable", "candidates": detail.get("candidates", 0)}
+            summary["blockers"].append("runtime_corpus_ocr_unavailable")
+        else:
+            ocr_deadline = time.monotonic() + 180
+            while time.monotonic() < ocr_deadline:
+                corpus_ocr = request_json("GET", f"{base_url}/api/corpus-ocr/status")
+                if corpus_ocr.get("status") not in {"queued", "running"}:
+                    break
+                time.sleep(1)
         summary["feature_results"]["corpus_ocr"] = corpus_ocr
         inventory = request_json("GET", f"{base_url}/api/corpus-inventory")
         retrieval_status = request_json("GET", f"{base_url}/api/retrieval-workbench/status")

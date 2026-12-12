@@ -17,7 +17,8 @@ import urllib.request
 from pathlib import Path
 
 
-def _run_frozen(executable: Path, sha256: str, repo: Path, input_path: Path, browser_environment: dict[str, str]) -> int:
+def _run_frozen(executable: Path, sha256: str, repo: Path, input_path: Path | None,
+                browser_environment: dict[str, str], *, journey: str = "filing") -> int:
     if not executable.is_file() or executable.name != "MaineFamilyLawLLM.exe":
         raise SystemExit("Select the exact frozen MaineFamilyLawLLM.exe.")
     with executable.open("rb") as stream:
@@ -51,10 +52,13 @@ def _run_frozen(executable: Path, sha256: str, repo: Path, input_path: Path, bro
             time.sleep(0.25)
         else:
             raise RuntimeError("Exact frozen runtime did not become healthy.")
-        result = subprocess.run(
-            ["node", str(repo / "scripts" / "verify_trusted_filing.mjs"), origin, str(input_path), sha256],
-            cwd=repo, env=browser_environment, timeout=150, check=False,
-        )
+        if journey == "filing" and input_path is not None:
+            proof = [str(repo / "scripts" / "verify_trusted_filing.mjs"), origin, str(input_path), sha256]
+        elif journey in {"records", "reopen"} and input_path is None:
+            proof = [str(repo / "scripts" / "verify_local_review.cjs"), origin, journey]
+        else:
+            raise ValueError("Unknown frozen proof or missing fixture.")
+        result = subprocess.run(["node", *proof], cwd=repo, env=browser_environment, timeout=210, check=False)
         with opener.open(origin + "/api/health", timeout=5) as response:
             if response.headers.get("X-MFL-Service-Instance") != instance:
                 raise RuntimeError("Frozen runtime identity changed during the browser test.")

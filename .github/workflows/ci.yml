@@ -54,6 +54,7 @@ jobs:
           tests/test_isolated_release_regression.py
           tests/test_workbench_session_scope.py
           tests/test_authority_refresh_journey.py
+          tests/test_indexed_review_roundtrip.py
           tests/test_evidence_review_revisions.py
           tests/test_command_center_snapshot_integrity.py
           tests/test_recovered_work_product.py

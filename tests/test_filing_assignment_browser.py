@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import secrets
 import socket
 import subprocess
 import threading
@@ -18,7 +19,7 @@ from legal.documents import storage
 from maine_family_law_llm import api
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "dist/model-candidates/compact-fleet-20260908"
+OUT = Path(os.environ.get("MFL_BROWSER_EVIDENCE_ROOT") or ROOT / "dist/model-candidates/compact-fleet-20260908")
 
 
 @pytest.mark.skipif(
@@ -26,6 +27,7 @@ OUT = ROOT / "dist/model-candidates/compact-fleet-20260908"
     reason="Opt-in real shipped-page assignment proof",
 )
 def test_assignment_ui_storage_reopen_and_scope(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAINE_MATTER_STORE_KEY", secrets.token_hex(16))
     case, doc, store, _ = assignment_fixture.__wrapped__(tmp_path)
     other = tmp_path / "other-fictional-matter"
     other.mkdir()

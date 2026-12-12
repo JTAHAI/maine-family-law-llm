@@ -2,6 +2,7 @@
 
 import json
 import os
+import secrets
 import socket
 import subprocess
 import threading
@@ -17,7 +18,7 @@ from legal.documents.workspace import get_document, list_documents, verify_audit
 from maine_family_law_llm import api
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "dist/model-candidates/compact-fleet-20260908"
+OUT = Path(os.environ.get("MFL_BROWSER_EVIDENCE_ROOT") or ROOT / "dist/model-candidates/compact-fleet-20260908")
 
 
 @pytest.mark.skipif(
@@ -105,6 +106,7 @@ def test_shipped_draft_save_reopen_and_matter_change(monkeypatch, tmp_path):
         ],
     )
     monkeypatch.setenv("MFL_IDEMPOTENCY_STATE_ROOT", str(tmp_path / "idempotency"))
+    monkeypatch.setenv("MAINE_MATTER_STORE_KEY", secrets.token_hex(16))
     # A model-response double exercises the actual runtime verifier/renderer.
     # This is deliberately NOT live model quality or production admission proof.
     result = _run(f'Unsupported assertion. "{SOURCE.text}" [1]').to_dict()
