@@ -29,7 +29,7 @@ jobs:
         run: python -m py_compile scripts/run-quality-checks.py
       - name: Chat library evidence
         run: python scripts/run-chat-library-evidence.py --require-ready --output docs/external-evidence/chat_library_workbench_evidence_ci.json
-      - name: Targeted tests
+      - name: Fast PR regression (targeted workflows, not installed-package certification)
         run: >-
           python -m pytest -q
           tests/test_answering_pipeline_guardrails.py
@@ -52,6 +52,18 @@ jobs:
           tests/test_official_fetch_transport.py
           tests/test_official_ingest_pipeline.py
           tests/test_isolated_release_regression.py
+          tests/test_workbench_session_scope.py
+          tests/test_authority_refresh_journey.py
+          tests/test_evidence_review_revisions.py
+          tests/test_command_center_snapshot_integrity.py
+          tests/test_recovered_work_product.py
+          tests/test_tracked_docx_derivative_proof.py
+          tests/test_pass81_guided_forms_acceptance.py
+          tests/test_pass71_tracked_docx_workflow_acceptance.py
+          tests/test_pass41_timeline_correction_acceptance.py
+          tests/test_pass42_claim_disposition_acceptance.py
+          tests/test_pass43_command_center_acceptance.py
+          tests/test_pass44_attachment_coverage_acceptance.py
           tests/test_pass48_51_launch_evidence_gates.py
           tests/test_pass48_51_launch_evidence_starter_kit.py
           tests/test_enterprise_release_control_v206.py

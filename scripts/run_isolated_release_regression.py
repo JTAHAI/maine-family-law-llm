@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,31 @@ def fixture_workspace(output: Path):
     return tempfile.TemporaryDirectory(prefix="fixtures-", dir=directory)
 
 
+def fixture_environment(parent: dict, workspace: Path) -> dict:
+    """Do not inherit a developer's pytest selection, temp roots or app profile."""
+    env = parent.copy()
+    env.pop("PYTEST_ADDOPTS", None)
+    paths = {
+        "tmp": ("TEMP", "TMP", "TMPDIR"),
+        "cache": ("XDG_CACHE_HOME",),
+        "cache/pip": ("PIP_CACHE_DIR",),
+        "cache/ruff": ("RUFF_CACHE_DIR",),
+        "cache/pyinstaller": ("PYINSTALLER_CONFIG_DIR",),
+        "cache/hf": ("HF_HOME",),
+        "cache/torch": ("TORCH_HOME",),
+        "profile/local": ("LOCALAPPDATA",),
+        "profile/roaming": ("APPDATA",),
+        "profile/config": ("XDG_CONFIG_HOME",),
+        "profile/data": ("XDG_DATA_HOME",),
+    }
+    for child, keys in paths.items():
+        path = workspace / child
+        path.mkdir(parents=True, exist_ok=True)
+        for key in keys:
+            env[key] = str(path)
+    return env
+
+
 def snapshot_source(output: Path) -> tuple[Path, dict]:
     """Use a real, small source identity with sibling authority fixtures.
 
@@ -159,7 +185,13 @@ def stop_owned_test_process(process, env: dict) -> None:
         if result.returncode != 0 and process.poll() is None:
             raise RuntimeError("Unable to stop owned test process tree")
     else:
-        process.kill()
+        # Only run_command's own session: the launcher, pytest and their
+        # workers must not outlive cancellation or hold fixture files open.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            if process.poll() is None:
+                raise RuntimeError("Unable to stop owned test process group")
     process.wait(timeout=15)
 
 
@@ -180,32 +212,36 @@ def run_command(
             stdout=output,
             stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            start_new_session=sys.platform != "win32",
         )
-        last_progress = started
-        while process.poll() is None:
-            if psutil is not None:
+        timed_out = False
+        try:
+            last_progress = started
+            while process.poll() is None:
+                if psutil is not None:
+                    try:
+                        peak_rss = max(peak_rss, psutil.Process(process.pid).memory_info().rss)
+                    except psutil.Error:
+                        pass
+                now = time.monotonic()
+                if now - started >= timeout:
+                    timed_out = True
+                    break
+                if now - last_progress >= 30:
+                    print(f"Still running {log.stem}: {now - started:.0f}s", flush=True)
+                    last_progress = now
                 try:
-                    peak_rss = max(peak_rss, psutil.Process(process.pid).memory_info().rss)
-                except psutil.Error:
+                    process.wait(timeout=min(1, timeout - (now - started)))
+                except subprocess.TimeoutExpired:
                     pass
-            if time.monotonic() - started > timeout:
+        finally:
+            # Includes Ctrl-C/SystemExit. Reap before closing logs or releasing
+            # temporary workspaces, and surface any cleanup failure.
+            if process.poll() is None:
                 stop_owned_test_process(process, env)
-                return {
-                    "exit_code": process.returncode,
-                    "timed_out": True,
-                    "seconds": round(time.monotonic() - started, 3),
-                    "peak_sampled_parent_rss": peak_rss,
-                }
-            if time.monotonic() - last_progress >= 30:
-                print(f"Still running {log.stem}: {time.monotonic() - started:.0f}s", flush=True)
-                last_progress = time.monotonic()
-            try:
-                process.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                pass
     return {
         "exit_code": process.returncode,
-        "timed_out": False,
+        "timed_out": timed_out,
         "seconds": round(time.monotonic() - started, 3),
         "peak_sampled_parent_rss": peak_rss,
     }
@@ -230,10 +266,15 @@ def main() -> int:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONPATH"] = str(source_root) + os.pathsep + str(source_root / "src")
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
-    collection_command = [sys.executable, "-m", "pytest", "-o", "addopts=", "--collect-only", "-q"]
     collection_log = output / "collection.log"
     with fixture_workspace(output) as collection_temp:
-        collection_env = {**env, "TEMP": collection_temp, "TMP": collection_temp, "TMPDIR": collection_temp}
+        collection_dir = Path(collection_temp)
+        collection_env = fixture_environment(env, collection_dir)
+        collection_command = [
+            sys.executable, "-m", "pytest", "-o", "addopts=", "--collect-only", "-q",
+            "-o", f"cache_dir={collection_dir / 'pytest-cache'}",
+            f"--basetemp={collection_dir / 'pytest-tmp'}",
+        ]
         collected = run_command(
             collection_command, collection_log, args.collection_timeout, collection_env,
             cwd=source_root,
@@ -276,11 +317,10 @@ def main() -> int:
     started = time.monotonic()
     # Owned, ephemeral fixture storage only; never reuse or delete user paths.
     with fixture_workspace(output) as temporary:
-        env["TEMP"] = temporary
-        env["TMP"] = temporary
-        env["TMPDIR"] = temporary
         for index, expected in enumerate(batches, 1):
             name = f"batch-{index:02d}"
+            batch_dir = Path(temporary) / name
+            batch_env = fixture_environment(env, batch_dir)
             argfile = output / f"{name}.args"
             argfile.write_text("\n".join(expected) + "\n", encoding="utf-8")
             junit = output / f"{name}.xml"
@@ -293,18 +333,20 @@ def main() -> int:
                 "-q",
                 "--tb=short",
                 "@" + str(argfile),
-                "--basetemp=" + str(Path(temporary) / name),
+                "-o", f"cache_dir={batch_dir / 'pytest-cache'}",
+                f"--basetemp={batch_dir / 'pytest-tmp'}",
                 "--junitxml=" + str(junit),
             ]
             print(f"Starting {name}/{len(batches)}: {len(expected)} tests", flush=True)
             result = run_command(
-                command, output / f"{name}.log", args.batch_timeout, env, cwd=source_root
+                command, output / f"{name}.log", args.batch_timeout, batch_env, cwd=source_root
             )
             result.update(name=name, command=command, expected=len(expected))
-            if junit.exists():
+            try:
                 result.update(audit_junit(junit, expected))
-            else:
+            except (OSError, ET.ParseError) as exc:
                 result.update(
+                    junit_error=type(exc).__name__,
                     coverage_matches_collection=False,
                     tests=0,
                     passed=0,
@@ -328,7 +370,8 @@ def main() -> int:
     report["status"] = (
         "pass"
         if all(
-            row["exit_code"] == 0 and row["coverage_matches_collection"]
+            row["exit_code"] == 0 and not row["timed_out"] and row["coverage_matches_collection"]
+            and row["failed_or_error"] == 0
             for row in report["batches"]
         )
         and report["totals"]["tests"] == len(nodeids)

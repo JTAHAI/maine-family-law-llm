@@ -154,3 +154,78 @@ def test_collection_timeout_retains_partial_log_and_failure_report(tmp_path, mon
     assert result["collection_exit"] == 1
     assert result["temporary_fixture_root_removed"] is True
     assert "test_partial" in (output / "collection.log").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_interrupted_run_reaps_owned_tree_before_propagating(tmp_path, monkeypatch, platform):
+    from scripts import run_isolated_release_regression as runner
+
+    calls = []
+    stopped = []
+
+    class Interrupted:
+        pid = 987654321
+
+        def poll(self):
+            return None
+
+        def wait(self, **kwargs):
+            raise KeyboardInterrupt
+
+    process = Interrupted()
+    monkeypatch.setattr(runner.sys, "platform", platform)
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **kw: calls.append(kw) or process)
+    monkeypatch.setattr(runner, "stop_owned_test_process", lambda child, env: stopped.append(child))
+    log = tmp_path / "interrupted.log"
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_command(["fictional-test"], log, 60, {})
+    assert stopped == [process]
+    assert calls[0]["start_new_session"] is (platform != "win32")
+    assert calls[0]["stdout"].closed
+
+
+def test_posix_cleanup_targets_the_owned_session_not_the_callers_group(monkeypatch):
+    from types import SimpleNamespace
+    from scripts import run_isolated_release_regression as runner
+
+    called = []
+    monkeypatch.setattr(runner.sys, "platform", "linux")
+    monkeypatch.setattr(runner.signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(runner.os, "killpg", lambda pid, sig: called.append((pid, sig)), raising=False)
+    process = SimpleNamespace(pid=123456, wait=lambda **kw: called.append(kw))
+    runner.stop_owned_test_process(process, {})
+    assert called == [(123456, 9), {"timeout": 15}]
+
+
+def test_collection_and_batch_have_private_roots_and_retain_truncated_junit(tmp_path, monkeypatch):
+    import json
+    from scripts import run_isolated_release_regression as runner
+
+    output = tmp_path / "dist" / "report"
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner.sys, "argv", ["runner", "--output", str(output)])
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *args, **kwargs: "abc\n")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k deselect --basetemp=outside")
+    temporary = []
+
+    def run(command, log, seconds, env, *, cwd):
+        assert "PYTEST_ADDOPTS" not in env
+        temporary.append(Path(env["TMP"]))
+        for key in ("TEMP", "TMP", "TMPDIR", "XDG_CACHE_HOME", "HF_HOME", "TORCH_HOME", "APPDATA", "LOCALAPPDATA"):
+            assert Path(env[key]).is_relative_to(output) and Path(env[key]).is_dir()
+        for flag in ("--basetemp=", "cache_dir="):
+            assert Path(next(arg.removeprefix(flag) for arg in command if arg.startswith(flag))).is_relative_to(output)
+        collecting = "--collect-only" in command
+        if collecting:
+            log.write_text("tests/test_foo.py::test_partial\n", encoding="utf-8")
+        else:
+            (output / "batch-01.xml").write_text("<testsuites>", encoding="utf-8")
+        return {"exit_code": 0 if collecting else 1, "timed_out": not collecting, "seconds": 1}
+
+    monkeypatch.setattr(runner, "run_command", run)
+    assert runner.main() == 1
+    result = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    assert result["status"] == "fail" and result["collected"] == 1
+    assert result["batches"][0]["junit_error"] == "ParseError"
+    assert not result["batches"][0]["coverage_matches_collection"]
+    assert len(set(temporary)) == 2 and all(not path.exists() for path in temporary)
