@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 from maine_family_law_llm import api
-from workbench_client import working_client
+from test_workbench_client import working_client
 
 
 def test_local_working_grant_is_scoped_and_cannot_assert_other_roles(monkeypatch, tmp_path):

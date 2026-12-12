@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from .source_manifest import SourceManifestEntry, load_manifest, validate_manifest
@@ -10,8 +11,9 @@ from .source_manifest import SourceManifestEntry, load_manifest, validate_manife
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "data" / "sources" / "manifest.seed.json"
 DEFAULT_FIXTURES_DIR = REPO_ROOT / "data" / "fixtures"
-DEFAULT_CACHE_DIR = REPO_ROOT / ".mfl_work" / "cache"
-DEFAULT_INDEX_PATH = REPO_ROOT / ".mfl_work" / "index" / "fixture_index.json"
+_FIXTURE_ROOT = Path(os.environ.get("MFL_FIXTURE_CACHE_ROOT") or REPO_ROOT / ".mfl_work")
+DEFAULT_CACHE_DIR = _FIXTURE_ROOT / "cache"
+DEFAULT_INDEX_PATH = _FIXTURE_ROOT / "index" / "fixture_index.json"
 
 
 def load_seed_manifest(path: str | Path = DEFAULT_MANIFEST_PATH) -> list[SourceManifestEntry]:

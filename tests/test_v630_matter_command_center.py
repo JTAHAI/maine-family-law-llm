@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from workbench_client import working_client
+from test_workbench_client import working_client
 
 from maine_family_law_llm import api as api_module
 

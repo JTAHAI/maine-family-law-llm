@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from workbench_client import working_client
+from test_workbench_client import working_client
 
 from legal.documents.workspace import create_document
 from legal.forms.header_suggestions import build_header_suggestions
@@ -50,20 +50,31 @@ def test_header_suggestion_api_is_matter_scoped_encrypted_audited_and_preserves_
     active = {"root": matter_a}
     monkeypatch.setattr(api_module, "active_case_root", lambda: active["root"])
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _root: [_record()])
+    # Synthetic source and authority roots must be siblings even for in-repo basetemp.
+    repo = tmp_path / "fixture-source"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MAINE_FAMILY_LAW_DATA_ROOT", str(tmp_path / "fixture-authority"))
     monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kwargs: {"status": "pass", "build_id": "f" * 24, "forms": _forms()})
     monkeypatch.setenv("MAINE_MATTER_STORE_KEY", "fictional-test-key")
     document = create_document(matter_a, title="Fictional form draft", content="FM-001", document_type="draft")
     client = working_client(api_module)
     created = client.post("/api/forms/session", json={"document_id": document["document_id"], "selected_form_ids": ["FM-001"], "approved": True})
-    assert created.status_code == 200
+    assert created.status_code == 200, created.text[:240]
     session_id = created.json()["session_id"]
     preview = client.post(f"/api/forms/session/{session_id}/header-suggestions/preview", json={"selected_record_ids": ["REC-1"]})
     assert preview.status_code == 200
     suggestion = next(item for item in preview.json()["suggestions"] if item["field_key"] == "docket_number")
     no_confirm = client.post(f"/api/forms/session/{session_id}/header-suggestions/apply", json={"selected_record_ids": ["REC-1"], "accepted_suggestion_ids": [suggestion["suggestion_id"]], "confirmed": False})
     assert no_confirm.status_code == 409
-    applied = client.post(f"/api/forms/session/{session_id}/header-suggestions/apply", json={"selected_record_ids": ["REC-1"], "accepted_suggestion_ids": [suggestion["suggestion_id"]], "confirmed": True})
+    body = {"selected_record_ids": ["REC-1"], "accepted_suggestion_ids": [suggestion["suggestion_id"]],
+            "confirmed": True, "expected_revision": created.json()["session"]["revision"],
+            "form_values": {"FM-001": {"plaintiff_name": "Unsaved fictional value"}}}
+    applied = client.post(f"/api/forms/session/{session_id}/header-suggestions/apply", json=body)
     assert applied.status_code == 200
+    assert applied.json()["session"]["form_values"]["FM-001"]["plaintiff_name"] == "Unsaved fictional value"
+    stale = client.post(f"/api/forms/session/{session_id}/header-suggestions/apply", json=body)
+    assert stale.status_code == 409 and stale.json()["detail"] == "forms_session_revision_conflict"
     assert applied.json()["session"]["form_values"]["FM-001"]["docket_number"] == "FM-2026-101"
     source = client.get(f"/api/forms/session/{session_id}/header-suggestions/{suggestion['suggestion_id']}/source")
     assert source.status_code == 200 and source.json()["exact_source_text"] == "Docket No.: FM-2026-101"

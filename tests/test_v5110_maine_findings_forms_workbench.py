@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from workbench_client import working_client
+from test_workbench_client import working_client
 
 from legal.documents.workspace import create_document, propose_revision, commit_revision
 from legal.drafting.findings_engine import Rule52BestInterestFindingsEngine

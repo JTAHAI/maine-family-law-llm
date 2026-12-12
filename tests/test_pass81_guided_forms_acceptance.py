@@ -1,7 +1,7 @@
 from pathlib import Path
 
 from fastapi.testclient import TestClient
-from workbench_client import working_client
+from test_workbench_client import working_client
 
 from legal.documents.workspace import commit_revision, create_document, propose_revision
 from legal.forms.session_store import GuidedFormSessionStore
@@ -62,6 +62,11 @@ def test_pass81_session_persists_validates_stale_forms_and_fails_closed(monkeypa
     active = {"root": matter_a}
     monkeypatch.setattr(api_module, "active_case_root", lambda: active["root"])
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _root: [])
+    # Synthetic source and authority roots must be siblings even for in-repo basetemp.
+    repo = tmp_path / "fixture-source"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MAINE_FAMILY_LAW_DATA_ROOT", str(tmp_path / "fixture-authority"))
     monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kwargs: {"status": "pass", "build_id": "f" * 24, "forms": _forms()})
     monkeypatch.setenv("MAINE_MATTER_STORE_KEY", "fictional-test-key")
     document = create_document(matter_a, title="Fictional form draft", content="FM-001.", document_type="draft")
@@ -87,6 +92,11 @@ def test_pass81_session_validation_rejects_changed_document_revision(monkeypatch
     root.mkdir()
     monkeypatch.setattr(api_module, "active_case_root", lambda: root)
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _root: [])
+    # Synthetic source and authority roots must be siblings even for in-repo basetemp.
+    repo = tmp_path / "fixture-source"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MAINE_FAMILY_LAW_DATA_ROOT", str(tmp_path / "fixture-authority"))
     monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kwargs: {"status": "pass", "build_id": "f" * 24, "forms": _forms()})
     document = create_document(root, title="Fictional form draft", content="FM-001.", document_type="draft")
     client = working_client(api_module)
@@ -113,6 +123,11 @@ def test_form_resume_partial_save_generation_and_invalidation(monkeypatch, tmp_p
     monkeypatch.setattr(api_module, "active_case_root", lambda: tmp_path)
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _: [])
     catalog = {"status": "pass", "build_id": "f" * 24, "forms": _forms()}
+    # Synthetic source and authority roots must be siblings even for in-repo basetemp.
+    repo = tmp_path / "fixture-source"
+    repo.mkdir()
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MAINE_FAMILY_LAW_DATA_ROOT", str(tmp_path / "fixture-authority"))
     monkeypatch.setattr(api_module.AuthorityProductService, "list_forms", lambda self, **kw: catalog)
     monkeypatch.setenv("MFL_VAULT_KEY_ROOT", str(tmp_path / "vault"))
     monkeypatch.delenv("MAINE_MATTER_STORE_KEY", raising=False)

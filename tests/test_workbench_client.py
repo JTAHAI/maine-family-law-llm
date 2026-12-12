@@ -1,4 +1,4 @@
-"""Drive the same non-certifying working session as the served desktop."""
+"""Shared client for tests driving the non-certifying local workbench session."""
 
 import hashlib
 import secrets
@@ -6,8 +6,8 @@ import secrets
 from fastapi.testclient import TestClient
 
 
-def working_client(api_module):
-    client = TestClient(api_module.app)
+def working_client(api_module, *, gateway=None):
+    client = TestClient(gateway if gateway is not None else api_module.app)
     assert client.get("/workbench").status_code == 200
     root = api_module.active_case_root()
     client.headers.update({
