@@ -15,6 +15,16 @@ FEATURE_TIER = os.environ.get("MFL_STORE_FEATURE_TIER", "essential").strip().low
 if FEATURE_TIER not in {"essential", "full"}:
     raise ValueError(f"unsupported MFL_STORE_FEATURE_TIER: {FEATURE_TIER}")
 FULL_DOCUMENT_INTELLIGENCE = FEATURE_TIER == "full"
+if FULL_DOCUMENT_INTELLIGENCE:
+    required = ("docling", "docling_parse", "docling_ibm_models", "rapidocr",
+                "presidio_analyzer", "spacy", "en_core_web_lg", "ocrmypdf", "pikepdf", "onnxruntime")
+    missing = [name for name in required if importlib.util.find_spec(name) is None]
+    if missing:
+        raise ValueError("Missing full-tier offline dependencies: " + ", ".join(missing))
+if not FULL_DOCUMENT_INTELLIGENCE and any(
+    importlib.util.find_spec(module) is not None for module in ("torch", "dateutil", "docling")
+):
+    raise ValueError("Essential Store builds require the isolated Essential build environment.")
 BUNDLED_SPECIALIST_ROOT_TEXT = os.environ.get(
     "MFL_STORE_BUNDLED_SPECIALIST_PACK_ROOT", ""
 ).strip()
@@ -147,6 +157,30 @@ def collect_runtime_submodules(package_name: str) -> list[str]:
     return sorted(modules)
 
 
+def torch_runtime_modules(root: Path) -> tuple[list[str], list[str]]:
+    """Torch 2.13 imports these helpers in _refs, checkpoint and distributed.
+
+    The upstream PyInstaller hook collects every torch submodule. Excluding
+    the parent breaks import torch; allowing the entire tree brings in
+    training test suites. Select the actual runtime leaves without importing.
+    """
+    prefix = "torch.testing._internal"
+    required = ("common_dtype", "logging_tensor", "composite_compliance",
+                "distributed/fake_pg", "distributed/__init__", "__init__")
+    keep = set()
+    for relative in required:
+        if not (root / (relative + ".py")).is_file():
+            raise ValueError("Missing Torch runtime helper: " + relative)
+        keep.add((prefix + "." + relative.replace("/", ".")).removesuffix(".__init__"))
+    excluded = set()
+    for source in root.rglob("*.py"):
+        module = ".".join((prefix, *source.relative_to(root).with_suffix("").parts))
+        module = module.removesuffix(".__init__")
+        if module not in keep:
+            excluded.add(module)
+    return sorted(keep), sorted(excluded)
+
+
 def include_runtime_data(source: str, destination: str) -> bool:
     """Keep test and cache trees out of the sealed application payload.
 
@@ -182,6 +216,13 @@ datas += collect_flat_files(ROOT / "licenses", destination="licenses", names=(
     "NotoSans-OFL-1.1.md", "OCRmyPDF-sRGB-Zlib.md",
 ))
 datas += collect_source_package_files(ROOT / "src" / "maine_family_law_llm", destination="src/maine_family_law_llm")
+# Keep qualification tools available to the source harness. They have no
+# shipped runtime entry point.
+qualification_only = {
+    ROOT / "src" / "maine_family_law_llm" / name
+    for name in ("install_lifecycle_qualification.py", "installed_runtime.py", "package_optimization.py")
+}
+datas = [(source, destination) for source, destination in datas if Path(source) not in qualification_only]
 # Keep the legal runtime tree available as source so PyInstaller's frozen app
 # can import the same modules the desktop runtime imports at startup.
 datas += collect_source_package_files(ROOT / "legal", destination="src/legal")
@@ -211,14 +252,17 @@ if FULL_DOCUMENT_INTELLIGENCE:
     datas += copy_metadata("en-core-web-lg")
     # OCRmyPDF loads fallback fonts and its ICC profile as package resources.
     # Module/metadata collection alone omits them and breaks searchable PDFs.
-    for package_name in ("presidio_analyzer", "tldextract", "docling", "docling_core", "docling_ibm_models", "rapidocr", "docling_parse", "ocrmypdf"):
+    # Docling Core imports the math symbol table even for plain text documents.
+    for package_name in ("presidio_analyzer", "tldextract", "docling", "docling_core", "latex2mathml", "docling_ibm_models", "rapidocr", "docling_parse", "ocrmypdf"):
         datas += collect_data_files(package_name)
+    for distribution in ("latex2mathml", "torch", "torchvision", "transformers"):
+        datas += copy_metadata(distribution)
 # ``docx`` is the import package; the installed distribution whose metadata
 # must accompany the frozen runtime is named ``python-docx``.
-for package_name in ("fastapi", "uvicorn", "httpx", "python-multipart", "pypdf", "pypdfium2", "cryptography", "python-docx", "docx-editor"):
+for package_name in ("fastapi", "uvicorn", "httpx", "python-multipart", "pypdf", "pypdfium2", "cryptography", "python-docx", "docx-editor", "tzdata"):
     datas += copy_metadata(package_name)
 if FULL_DOCUMENT_INTELLIGENCE:
-    for package_name in ("docling", "docling-slim", "docling-core", "docling-ibm-models", "docling-parse", "rapidocr", "presidio-analyzer", "tldextract", "ocrmypdf", "spacy", "sqlite-vec", "qdrant-client", "pikepdf", "fpdf2", "uharfbuzz"):
+    for package_name in ("docling", "docling-slim", "docling-core", "docling-ibm-models", "docling-parse", "rapidocr", "onnxruntime", "presidio-analyzer", "tldextract", "ocrmypdf", "spacy", "sqlite-vec", "qdrant-client", "pikepdf", "fpdf2", "uharfbuzz"):
         datas += copy_metadata(package_name)
     # FAST INTERCHANGE can use an independently admitted external pack or an
     # optional release-validated built-in pair. These packages provide the
@@ -247,7 +291,19 @@ hiddenimports += [
     "legal.release.ga_release",
 ]
 if FULL_DOCUMENT_INTELLIGENCE:
-    hiddenimports.append("en_core_web_lg")
+    # Transformers dispatches these classes from the offline Heron layout
+    # config by name. No need to collect every unrelated model family.
+    hiddenimports.extend([
+        "en_core_web_lg", "onnxruntime", "torch", "torchvision",
+        "transformers.models.rt_detr.configuration_rt_detr",
+        "transformers.models.rt_detr.configuration_rt_detr_resnet",
+        "transformers.models.rt_detr.image_processing_rt_detr",
+        "transformers.models.rt_detr.image_processing_pil_rt_detr",
+        "transformers.models.rt_detr.modeling_rt_detr",
+        "transformers.models.rt_detr.modeling_rt_detr_resnet",
+        "transformers.models.rt_detr_v2.configuration_rt_detr_v2",
+        "transformers.models.rt_detr_v2.modeling_rt_detr_v2",
+    ])
 # The canonical ``src/maine_family_law_llm`` tree is deliberately bundled as
 # source data above. The repository-root package is only a runtime shim that
 # points at that tree; asking PyInstaller to collect submodules from the shim
@@ -264,9 +320,14 @@ hiddenimports = sorted(set(hiddenimports))
 excluded_packages = [
     "pytest", "tests", "tkinter.test", "unittest.test",
     "spacy.tests", "thinc.tests", "thinc.extra.tests",
-    "torch.fx.passes.tests", "torch.testing._internal",
+    "torch.fx.passes.tests",
 ]
-if not FULL_DOCUMENT_INTELLIGENCE:
+if FULL_DOCUMENT_INTELLIGENCE:
+    torch_root = Path(importlib.util.find_spec("torch").origin).parent
+    runtime_helpers, internal_tests = torch_runtime_modules(torch_root / "testing" / "_internal")
+    hiddenimports.extend(runtime_helpers)
+    excluded_packages.extend(internal_tests)
+else:
     excluded_packages += [
         "torch",
         "torchvision",
@@ -281,10 +342,20 @@ if not FULL_DOCUMENT_INTELLIGENCE:
         "ocrmypdf",
     ]
 
+# torchvision opens its Windows operators by filename. The default hook
+# assumes importable modules, but these two libraries are loaded dynamically.
+vision_binaries = []
+if FULL_DOCUMENT_INTELLIGENCE:
+    vision = Path(importlib.util.find_spec("torchvision").origin).parent
+    for library in ("_C.pyd", "image.pyd"):
+        if not (vision / library).is_file():
+            raise ValueError("Missing torchvision runtime: " + library)
+        vision_binaries.append((str(vision / library), "torchvision"))
+
 a = Analysis(
     [str(ROOT / "app" / "store_entrypoint.py")],
     pathex=[str(ROOT / "src"), str(ROOT)],
-    binaries=[],
+    binaries=vision_binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
@@ -296,7 +367,18 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-exe = EXE(
+class StoreEXE(EXE):
+    def _bootloader_file(self, exe, extension=None):
+        local = os.environ.get("FAMILY_LAW_WINDOWS_ONEDIR_BOOTLOADER")
+        if not local:
+            return super()._bootloader_file(exe, extension)
+        if sys.platform != "win32" or self.console or self.debug or not self.exclude_binaries:
+            raise ValueError("The Windows Store bootloader supports release windowed onedir only.")
+        path = Path(local).resolve(strict=True)
+        return str(path)
+
+
+exe = StoreEXE(
     pyz,
     a.scripts,
     [],
@@ -311,6 +393,7 @@ exe = EXE(
     argv_emulation=False,
     target_arch=None,
     icon=str(ICON_PATH),
+    manifest=str(ROOT / "store" / "pyinstaller" / "windows-app.manifest"),
 )
 
 coll = COLLECT(

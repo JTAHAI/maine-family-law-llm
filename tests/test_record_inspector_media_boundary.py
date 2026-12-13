@@ -53,7 +53,8 @@ def test_production_media_loader_and_inspector_lifecycle(scenario):
     assert node, "Node is required for production preview lifecycle tests"
     script = (ROOT / "src/maine_family_law_llm/ui/workbench.js").read_text(encoding="utf-8")
     functions = (
-        script[
+        script[script.index("    let privacyScanController ="):script.index("    const cancelPrivacyScan =")]
+        + script[
             script.index("    const RECORD_INSPECTOR_PREVIEW_MAX_BYTES") : script.index(
                 "    function renderRecordInspector("
             )
@@ -154,8 +155,10 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
       e=>e.name==='AbortError');
    assert.equal(created.length,0);
  } else if(scenario==='close_revokes'){
+   privacyScanController=new AbortController();
    recordInspectorController=controller;recordInspectorObjectUrl='blob:prior';
    recordInspectorViewer.innerHTML='prior private media';closeRecordInspector();
+   assert.equal(privacyScanController.signal.aborted,true);
    assert.equal(controller.signal.aborted,true);assert.deepEqual(revoked,['blob:prior']);
    assert.equal(recordInspectorViewer.innerHTML,'');assert.equal(recordInspector.hidden,true);
  } else if(scenario==='open_success'){

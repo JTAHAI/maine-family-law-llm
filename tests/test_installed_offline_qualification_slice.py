@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import socket
 import subprocess
 import time
@@ -13,7 +15,8 @@ from docx import Document
 
 from legal.document_intelligence.service import analyze_document, document_intelligence_status
 from legal.retrieval.optional_backends import optional_backend_status
-from maine_family_law_llm.installed_runtime import resolve_installed_runtime_executable
+from maine_family_law_llm.install_lifecycle_qualification import _package_registration, _start_menu_entries
+from maine_family_law_llm.installed_runtime import DEFAULT_PACKAGE_NAME, resolve_installed_runtime_executable
 from maine_family_law_llm.local_only_boundary import LocalOnlyNetworkBlocked, local_only_network_boundary
 
 
@@ -64,13 +67,47 @@ def test_resolve_installed_runtime_executable_prefers_appx_location(monkeypatch,
         stdout=json.dumps(payload),
         stderr="",
     )
-    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: completed)
+    def query(arguments, **kwargs):
+        assert DEFAULT_PACKAGE_NAME not in arguments[-1]
+        assert kwargs["env"]["FAMILY_LAW_PACKAGE_QUERY"] == DEFAULT_PACKAGE_NAME
+        assert kwargs["timeout"] == 30
+        return completed
+
+    monkeypatch.setattr(subprocess, "run", query)
 
     resolution = resolve_installed_runtime_executable()
     assert resolution.available is True
     assert resolution.source == "appx_package"
     assert resolution.executable_path == str(install / "MaineFamilyLawLLM.exe")
     assert resolution.install_location == str(install)
+
+
+def test_installed_runtime_rejects_invalid_package_selectors(monkeypatch):
+    def unexpected_query(*args, **kwargs):
+        pytest.fail("invalid identity reached the package-query shell")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_query)
+    with pytest.raises(ValueError, match="Invalid Windows package identity"):
+        resolve_installed_runtime_executable("Example.Invalid*Package")
+
+
+def test_package_registration_does_not_use_malformed_shell_output(monkeypatch):
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess([], 0, "not JSON", ""),
+    )
+    assert _package_registration() == {}
+    assert _start_menu_entries(DEFAULT_PACKAGE_NAME) == []
+
+
+def test_start_menu_qualification_checks_app_identity_for_each_entry(monkeypatch):
+    expected = {"AppID": f"{DEFAULT_PACKAGE_NAME}_example!App", "Name": "Installed app"}
+    other = {"AppID": "Example.Unrelated_example!App", "Name": "Unrelated app"}
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess([], 0, json.dumps([other, expected]), ""),
+    )
+    assert _start_menu_entries(DEFAULT_PACKAGE_NAME) == [expected]
 
 
 def test_local_only_network_boundary_blocks_and_restores_socket_hooks() -> None:
@@ -133,7 +170,7 @@ def test_frozen_document_worker_uses_internal_store_command(monkeypatch, tmp_pat
 
     monkeypatch.setattr(service.sys, "frozen", True, raising=False)
     monkeypatch.setattr(service.sys, "executable", "MaineFamilyLawLLM.exe")
-    monkeypatch.setattr(service.subprocess, "run", fake_run)
+    monkeypatch.setattr(service.ParserSandbox, "run", staticmethod(fake_run))
 
     result = service._run_worker("presidio", source, timeout=10)
 
@@ -158,6 +195,12 @@ def test_frozen_document_engines_resolve_beside_executable(monkeypatch, tmp_path
 
     assert service._bundle_root() == runtime_root
     assert service._bundled_tesseract_root() == runtime_root / "store" / "tesseract"
+    monkeypatch.setenv("MFL_DOCLING_ARTIFACTS_PATH", str(tmp_path / "developer-cache"))
+    path = runtime_root / "store/docling/models"
+    assert service._bundled_docling_artifacts_path() == path
+    for folder in service.DOCLING_REQUIRED_MODEL_DIRS:
+        (path / folder).mkdir(parents=True)
+    assert not service._bundled_docling_artifacts_available(path)
 
 
 def test_presidio_worker_disables_public_suffix_network_refresh() -> None:
@@ -169,19 +212,49 @@ def test_presidio_worker_disables_public_suffix_network_refresh() -> None:
     assert "fallback_to_snapshot=True" in source
 
 
-def test_installed_runtime_api_launches_and_serves_feature_status() -> None:
-    resolution = resolve_installed_runtime_executable()
-    if not resolution.executable_path:
-        pytest.skip("No installed or bundled runtime executable is available.")
+def test_exact_frozen_runtime_api_launches_and_serves_feature_status(tmp_path: Path) -> None:
+    candidate = os.environ.get("MFL_QA_FROZEN_RUNTIME_EXE", "").strip()
+    if not candidate:
+        pytest.skip("No exact frozen candidate supplied; installed Store lifecycle is qualified separately.")
+    executable = Path(candidate).resolve(strict=True)
+    assert executable.name == "MaineFamilyLawLLM.exe"
+    assert executable.is_file()
+    with executable.open("rb") as stream:
+        assert hashlib.file_digest(stream, "sha256").hexdigest() == os.environ.get(
+            "MFL_QA_FROZEN_RUNTIME_SHA256"
+        ), "Frozen candidate SHA-256 missing or mismatched"
 
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
+    profile = tmp_path / "isolated-profile"
+    profile.mkdir()
+    environment = {
+        name: value for name, value in os.environ.items()
+        if not name.startswith(("MFL_", "MAINE_"))
+    }
+    environment.update(
+        LOCALAPPDATA=str(profile),
+        MFL_RUNTIME_MODE="store",
+        MAINE_FAMILY_LAW_DATA_ROOT=str(profile / "data"),
+        MFL_AUTHORITY_DATA_ROOT=str(profile / "empty-authority"),
+        MFL_RUNTIME_STATE_ROOT=str(profile / "state"),
+        MFL_IDEMPOTENCY_STATE_ROOT=str(profile / "idempotency"),
+        MFL_VAULT_KEY_ROOT=str(profile / "vault"),
+        HTTP_PROXY="http://127.0.0.1:9",
+        HTTPS_PROXY="http://127.0.0.1:9",
+        ALL_PROXY="http://127.0.0.1:9",
+        NO_PROXY="localhost,127.0.0.1,::1",
+        TRANSFORMERS_OFFLINE="1",
+        HF_HUB_OFFLINE="1",
+    )
     process = subprocess.Popen(
-        [resolution.executable_path, "--serve-local-api", "--port", str(port)],
-        cwd=str(Path(resolution.executable_path).parent),
+        [str(executable), "--serve-local-api", "--port", str(port)],
+        cwd=str(executable.parent),
+        env=environment,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         text=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
         health = _wait_for_json(f"{base_url}/api/health", timeout_s=180)
@@ -191,7 +264,6 @@ def test_installed_runtime_api_launches_and_serves_feature_status() -> None:
         # The current canonical local gateway reports ``ok`` for healthy
         # desktop operation; older runtime contracts used ready/degraded.
         assert health["status"] in {"ok", "ready", "degraded"}
-        assert resolution.executable_path.endswith("MaineFamilyLawLLM.exe")
         assert version["workbench_url"] == "/"
         assert doc_status["local_only"] is True
         assert "workbench" in root.lower()

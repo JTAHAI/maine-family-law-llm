@@ -127,23 +127,16 @@ def test_offline_build_requires_preexisting_environment_without_mutating_output(
     sentinel = output / "preserve.txt"
     sentinel.write_text("existing output", encoding="utf-8")
     env = os.environ.copy()
-    # Windows GetFolderPath reads the profile registry, not LOCALAPPDATA.
-    # Redirect only the build-cache location in a copy of the real script;
-    # never let a negative fixture start PyInstaller in the user's real venv.
+    # Redirect the tier-specific cache resolver in a copy of the real script
+    # so a negative fixture cannot use the user's build environment.
     source = (ROOT / "scripts/build-store-runtime.ps1").read_text(encoding="utf-8")
     cache_line = next(line for line in source.splitlines() if line.startswith("$venvRoot = "))
-    legacy_cache_line = next(
-        line for line in source.splitlines() if line.startswith("$legacyVenvRoot = ")
-    )
     missing_cache = tmp_path / "missing-build-environment"
     fixture_script = tmp_path / "build-store-runtime.ps1"
     fixture_script.write_text(
         source.replace(
             cache_line,
             "$venvRoot = '" + str(missing_cache).replace("'", "''") + "'",
-        ).replace(
-            legacy_cache_line,
-            "$legacyVenvRoot = '" + str(missing_cache).replace("'", "''") + "'",
         ),
         encoding="utf-8",
     )

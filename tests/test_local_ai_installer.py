@@ -1,4 +1,5 @@
 """Deterministic setup tests: no download, installer, or user model mutation."""
+import hashlib
 import io
 import json
 import threading
@@ -101,9 +102,49 @@ def test_installer_hash_failure_never_executes_and_removes_own_partial(monkeypat
 
 def test_smoke_rejects_truncated_or_empty_reply(monkeypatch):
     from legal.agent_runtime.providers import CuratedOllamaReasoningClient
+    monkeypatch.setattr(CuratedOllamaReasoningClient, "refresh_artifact_identity",
+                        lambda _: {"digest": "sha256:" + mod.MODELS["qwen3:4b"]["sha256"]})
     monkeypatch.setattr(CuratedOllamaReasoningClient, "generate_response", lambda *a: SimpleNamespace(excerpts=()))
     with pytest.raises(LocalAiSetupError, match="smoke_failed"):
         mod.WindowsBackend().smoke("qwen3:4b")
+
+
+def test_matching_approved_tag_reused_without_pull_and_ambiguous_profile_blocked(monkeypatch, tmp_path):
+    model = "qwen3:4b"
+    alternate = "qwen3:4b-thinking-2507-q4_K_M"
+    pool = {alternate: mod.MODELS[model]["sha256"]}
+    monkeypatch.setattr(mod, "installed_models", lambda: (True, pool))
+    monkeypatch.setattr(mod, "local_request", lambda *a, **k: pytest.fail("must not download"))
+    monkeypatch.setattr(mod, "model_root", lambda: tmp_path)
+    monkeypatch.setattr(mod, "profile_hardware", lambda _: SimpleNamespace(as_dict=lambda: {}))
+    plan = mod.inspect_model(model, tmp_path)
+    assert plan["download_bytes"] == 0 and plan["resolved_tag"] == alternate
+    mod.WindowsBackend().ensure_model(model, threading.Event(), lambda *a: None)
+    pool[model] = "a" * 64
+    assert "existing_model_revision_differs_no_overwrite" in mod.inspect_model(model, tmp_path)["blockers"]
+
+
+def test_model_preflight_distinguishes_other_profile_and_incomplete_download(monkeypatch, tmp_path):
+    model = "qwen3:4b"
+    raw = json.dumps({"config": {"digest": "sha256:" + "a"*64, "size": 123}, "layers": []}).encode()
+    manifest = tmp_path / "manifests/registry.ollama.ai/library/qwen3/4b"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes(raw)
+    monkeypatch.setitem(mod.MODELS[model], "sha256", hashlib.sha256(raw).hexdigest())
+    monkeypatch.setattr(mod, "model_root", lambda: tmp_path)
+    monkeypatch.setattr(mod, "profile_hardware", lambda _: SimpleNamespace(as_dict=lambda: {}))
+    monkeypatch.setattr(mod, "installed_models", lambda: (True, {}))
+    assert mod.inspect_model(model, tmp_path)["model_status"] == "incomplete_installation"
+    (tmp_path / "blobs").mkdir()
+    (tmp_path / "blobs" / ("sha256-" + "a"*64)).write_bytes(b"x"*123)
+    plan = mod.inspect_model(model, tmp_path)
+    assert "model_profile_mismatch" in plan["blockers"] and not plan["model_installed"]
+    assert str(tmp_path) not in plan["guidance"]
+    monkeypatch.setattr(mod, "installed_models", lambda: (False, {}))
+    monkeypatch.setattr(mod, "engine_path", lambda: tmp_path / "ollama.exe")
+    assert mod.inspect_model(model, tmp_path)["runtime_status"] == "endpoint_unreachable"
+    monkeypatch.setattr(mod, "engine_path", lambda: None)
+    assert mod.inspect_model(model, tmp_path)["runtime_status"] == "runtime_unavailable"
 
 
 def test_valid_hash_still_requires_publisher_signature(monkeypatch, tmp_path):

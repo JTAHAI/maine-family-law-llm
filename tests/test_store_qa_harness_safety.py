@@ -11,6 +11,49 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "qualify-v700-qa-msix
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell parameter binding")
 
 
+def test_staging_only_accepts_the_executable_that_passed_both_frozen_workers(tmp_path):
+    script = SCRIPT.with_name("build-msix.ps1")
+    exe = tmp_path / "MaineFamilyLawLLM.exe"
+    exe.write_bytes(b"fictional frozen payload")
+    command = r"""
+    $ErrorActionPreference = 'Stop'
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile(
+        $env:MFL_QA_SCRIPT, [ref]$null, [ref]$null)
+    foreach ($fn in $ast.FindAll({param($n)
+        $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $n.Name -in @('Get-Sha256Hex', 'Assert-FrozenEngineIdentity')
+    }, $true)) { . ([scriptblock]::Create($fn.Extent.Text)) }
+    $hash = Get-Sha256Hex $env:MFL_QA_EXE
+    function Probe($name) {
+        @{package_name=$name;offline_functional_smoke_result=@{
+            status='pass';execution_level='frozen_document_worker';runtime_sha256=$hash
+        }}
+    }
+    function Verify($rows) {
+        try { Assert-FrozenEngineIdentity $env:MFL_QA_EXE $hash $rows 'full'; return $true }
+        catch { return $false }
+    }
+    $d = Probe 'docling'
+    $p = Probe 'presidio-analyzer'
+    $results = @((Verify @($d,$p)), (Verify @($d)), (Verify @($d,$p,$d)))
+    $p.offline_functional_smoke_result.runtime_sha256 = '0' * 64
+    $results += Verify @($d,$p)
+    $p = Probe 'presidio-analyzer'
+    $p.offline_functional_smoke_result.execution_level = 'build_python'
+    $results += Verify @($d,$p)
+    $p = Probe 'presidio-analyzer'
+    [IO.File]::AppendAllText($env:MFL_QA_EXE, 'changed')
+    $results += Verify @($d,$p)
+    $results | ConvertTo-Json -Compress
+    """
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+        env={**os.environ, "MFL_QA_SCRIPT": str(script), "MFL_QA_EXE": str(exe)},
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    assert json.loads(result.stdout) == [True, False, False, False, False, False]
+
+
 @pytest.mark.parametrize(
     ("arguments", "expected"),
     [

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from test_workbench_client import working_client
 
 from maine_family_law_llm import api as api_module
 
@@ -31,7 +32,7 @@ def _records() -> list[dict[str, object]]:
 def _client(monkeypatch, case_root: Path, rows: list[dict[str, object]] | None = None) -> TestClient:
     monkeypatch.setattr(api_module, "active_case_root", lambda: case_root)
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _root: rows or _records())
-    return TestClient(api_module.app)
+    return working_client(api_module)
 
 
 def test_timeline_correction_rebinds_only_to_active_matter_records_and_keeps_history(monkeypatch, tmp_path: Path) -> None:

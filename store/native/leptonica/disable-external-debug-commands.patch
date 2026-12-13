@@ -1,0 +1,65 @@
+--- a/src/utils2.c
++++ b/src/utils2.c
+@@ -2649,56 +2649,20 @@
+ 
+ 
+ /*--------------------------------------------------------------------*
+- *          Special debug/test function for calling 'system'          *
++ *          External debug commands are disabled in this build.       *
+  *--------------------------------------------------------------------*/
+-#if defined(__APPLE__)
+-  #include "TargetConditionals.h"
+-#endif  /* __APPLE__ */
+-
+ /*!
+  * \brief   callSystemDebug()
+  *
+- * \param[in]    cmd      command to be exec'd
+- * \return  0 on success
+- *
+- * <pre>
+- * Notes:
+- *      (1) The C library 'system' call is only made through this function.
+- *          It only works in debug/test mode, where the global variable
+- *          LeptDebugOK == TRUE.  This variable is set to FALSE in the
+- *          library as distributed, and calling this function will
+- *          generate an error message.
+- * </pre>
++ * \param[in]    cmd      unused
++ * \return  1 because this build never runs a debug command
+  */
+ l_int32
+ callSystemDebug(const char *cmd)
+ {
+-l_int32  ret;
+-
+-    if (!cmd) {
+-        L_ERROR("cmd not defined\n", __func__);
+-        return 1;
+-    }
+-    if (LeptDebugOK == FALSE) {
+-        L_INFO("'system' calls are disabled\n", __func__);
+-        return 1;
+-    }
+-
+-#if defined(__APPLE__)  /* iOS 11 does not support system() */
+-
+-  #if (defined(TARGET_OS_OSX) && TARGET_OS_OSX == 1)  /* Mac OS X */
+-    ret = system(cmd);
+-  #elif TARGET_OS_IPHONE || defined(OS_IOS)  /* iOS */
+-    L_ERROR("iOS 11 does not support system()\n", __func__);
+-  #endif  /* TARGET_OS_OSX */
+-
+-#else /* ! __APPLE__ */
+-
+-   ret = system(cmd);
+-
+-#endif /* __APPLE__ */
+-
+-   return ret;
++    (void)cmd;
++    L_ERROR("external debug programs are disabled\n", __func__);
++    return 1;
+ }
+ 
+ 

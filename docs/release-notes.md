@@ -1,3 +1,23 @@
+## v10.0.0 — Offline document review (release candidate)
+
+- Review timeline corrections, trace claims to records, and track missing attachments.
+- Resume forms and compare tracked Word edits without replacing the original.
+- Inspect OCR and privacy results before using a working copy. Human review remains required.
+- Local reasoning models remain optional. No legal model weights are bundled.
+
+## v9.0.3 — Microsoft Store packaging update
+
+- Advances the app and package version while retaining the Windows package identity and publisher.
+- Keeps the safer review and export workflow from v9.0.2. No new model weights or data migration.
+
+## v9.0.2 — Safer review and export
+
+- Bind reviewer sign-off to the exact draft and a configured matter-scoped credential.
+- Recheck approval and source evidence before downloading the reviewed TXT. Other formats stay working copies.
+- Keep deliberation within confirmed tool permissions and verify legal claims against admitted source text.
+- Improve blocked-action messages and keyboard focus in the review controls.
+- Optional 4B and 8B setup remains available in chat; no legal-specialist weights are bundled.
+
 ## v9.0.1 — Guided local AI setup in chat
 
 - Chat checks hardware, disk space, Ollama and the selected 4B or 8B model.

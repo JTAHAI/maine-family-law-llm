@@ -17,7 +17,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from pypdf import PdfReader, PdfWriter
 
 from .legal_matter_classifier import classify_legal_matter
-from .local_corpus_index import rebuild_local_content_index, search_local_content_index, summarize_local_search
+from .local_corpus_index import parse_path, rebuild_local_content_index, search_local_content_index, summarize_local_search
 from .privacy_classifier import classify_privacy
 from .question_bank import write_question_bank
 from .role_package_builder import ROLE_PACKAGE_DEFS, build_role_packages
@@ -976,6 +976,9 @@ def read_text_for_record(path: Path, source_type: str) -> tuple[str, dict[str, s
         text, pages = parse_pdf(path)
         return text, {}, pages
     if source_type in {"native_document", "spreadsheet"}:
+        if path.suffix.lower() in {".docx", ".xlsx", ".doc", ".xls", ".ods", ".odt"}:
+            parsed = parse_path(path)
+            return parsed.text, {}, parsed.page_count
         try:
             return path.read_text(encoding="utf-8", errors="replace"), {}, 1
         except Exception:
@@ -1146,7 +1149,7 @@ def build_case_corpus(
         if not source_mutation_pass:
             raise RuntimeError(f"Source mutation detected for {path}")
         evidence_id = f"EV-{case_short}-{datetime.now().strftime('%Y%m%d')}-{idx:04d}"
-        derivative_text = text_value.strip() or f"Inventory-only {source_type} record for {path.name}."
+        derivative_text = text_value.strip()
         derivative_hash = sha256_text(derivative_text)
         external_allowed = bool(legal["external_release_allowed"] and privacy["external_release_allowed"])
         private_copy_relpath = ""
@@ -1171,7 +1174,7 @@ def build_case_corpus(
             "date_discovered": utc_now(),
             "date_created_if_available": email_fields.get("date", "") if email_fields else "",
             "date_modified": datetime.fromtimestamp(path.stat().st_mtime, tz=UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
-            "parser_status": "parsed" if source_type != "unsupported" else "unsupported",
+            "parser_status": "unsupported" if source_type == "unsupported" else ("parsed" if derivative_text else "metadata_only"),
             "text_status": "available" if derivative_text else "not_available",
             "ocr_status": "not_needed" if source_type != "image" else "needs_ocr",
             "privacy_status": privacy["privacy_status"],
@@ -1292,7 +1295,13 @@ def build_case_corpus(
         "<h1>Privacy Summary</h1><p>External releases exclude unrelated personal material and preserve sensitivity flags.</p>",
     )
     write_json(case_root / "14_QUARANTINE_UNREADABLE_UNSUPPORTED" / "problem_files.json", problem_files)
-    write_json(case_root / "13_DUPLICATES_VERSION_HISTORY" / "exact_duplicates.json", [])
+    duplicates: dict[str, list[str]] = {}
+    for row in records:
+        duplicates.setdefault(row["source_hash"], []).append(row["evidence_id"])
+    write_json(case_root / "13_DUPLICATES_VERSION_HISTORY" / "exact_duplicates.json", [
+        {"source_hash": digest, "original_id": ids[0], "copy_ids": ids[1:]}
+        for digest, ids in sorted(duplicates.items()) if len(ids) > 1
+    ])
     write_json(case_root / "13_DUPLICATES_VERSION_HISTORY" / "near_duplicates.json", [])
     write_json(case_root / "13_DUPLICATES_VERSION_HISTORY" / "version_groups.json", [])
     write_json(case_root / "13_DUPLICATES_VERSION_HISTORY" / "source_to_derivative_graph.json", {row["source_path"]: row["derivative_hash"] for row in records})

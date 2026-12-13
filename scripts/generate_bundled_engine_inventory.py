@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from pypdf import PdfWriter
+from pypdf import PdfReader
 
 
 @dataclass(frozen=True)
@@ -59,8 +59,10 @@ ENGINE_DEFINITIONS: tuple[EngineDefinition, ...] = (
         package_name="docling",
         module_name="docling",
         smoke_group="docling",
-        required_paths=("store/docling/models",),
-        path_markers=("docling",),
+        required_paths=("store/docling/models", "_internal/latex2mathml/unimathsymbols.txt",
+                        "_internal/rapidocr/config.yaml", "_internal/rapidocr/default_models.yaml",
+                        "_internal/torchvision/_C.pyd", "_internal/torchvision/image.pyd"),
+        path_markers=("docling", "latex2mathml", "rapidocr", "onnxruntime"),
     ),
     EngineDefinition(
         package_name="ocrmypdf",
@@ -191,21 +193,32 @@ def _measure_import(module_name: str) -> tuple[bool, int, str]:
         )
 
 
+_PAGE_TEXT = "FICTIONAL REVIEW RECORD"
+
+
 def _write_minimal_pdf(path: Path) -> None:
-    writer = PdfWriter()
-    writer.add_blank_page(width=612, height=792)
-    with path.open("wb") as handle:
-        writer.write(handle)
+    from fpdf import FPDF
+
+    pdf = FPDF(unit="pt", format="letter")
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=24)
+    pdf.text(60, 96, _PAGE_TEXT)
+    pdf.output(str(path))
 
 
 def _smoke_presidio_stack(runtime_root: Path) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="mfl-presidio-frozen-") as temporary:
         sample = Path(temporary) / "sample.txt"
-        sample.write_text(
-            "John Smith lives at 11 Main Street in Portland, Maine. Email john.smith@example.com.",
-            encoding="utf-8",
-        )
+        email = "fictional.review@example.com"
+        text = f"FICTIONAL TEST. Contact: {email} for review."
+        sample.write_text(text, encoding="utf-8")
         result = _run_frozen_document_worker(runtime_root, "presidio", sample, timeout=240)
+    findings = result.get("findings")
+    if (not isinstance(findings, list) or result.get("finding_count") != len(findings)
+            or not any(isinstance(f, dict) and f.get("entity_type") == "EMAIL_ADDRESS"
+                       and f.get("recognizer") == "presidio" and f.get("start") == text.index(email)
+                       and f.get("end") == text.index(email) + len(email) for f in findings)):
+        raise RuntimeError("Frozen Presidio did not locate the exact fictional email.")
     return {
         "status": "pass",
         "findings": int(result.get("finding_count") or 0),
@@ -218,6 +231,11 @@ def _smoke_docling(runtime_root: Path) -> dict[str, Any]:
         sample_pdf = Path(temporary) / "sample.pdf"
         _write_minimal_pdf(sample_pdf)
         result = _run_frozen_document_worker(runtime_root, "docling", sample_pdf, timeout=480)
+        blocks = result.get("blocks")
+        if (not isinstance(blocks, list) or result.get("block_count") != len(blocks)
+                or not any(isinstance(b, dict) and b.get("page_number") == 1
+                           and str(b.get("text", "")).strip() == _PAGE_TEXT for b in blocks)):
+            raise RuntimeError("Frozen Docling did not return the exact text on page 1.")
         return {
             "status": "pass",
             "blocks": int(result.get("block_count") or 0),
@@ -268,18 +286,19 @@ def _run_frozen_document_worker(
         timeout=timeout,
         env=env,
     )
-    if not output_path.is_file():
+    if not output_path.is_file() or output_path.is_symlink():
         raise RuntimeError(
             f"Frozen {adapter} worker did not create a result (exit {completed.returncode})."
         )
     payload = json.loads(output_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or payload.get("status") != "pass":
+    if (completed.returncode != 0 or not isinstance(payload, dict) or payload.get("status") != "pass"
+            or payload.get("adapter") != adapter or payload.get("review_required") is not True):
         detail = (
             str(payload.get("error") or payload.get("status") or "invalid_result")
             if isinstance(payload, dict)
             else "invalid_result"
         )
-        raise RuntimeError(f"Frozen {adapter} worker failed: {detail[:500]}")
+        raise RuntimeError(f"Frozen {adapter} worker failed (exit {completed.returncode}): {detail[:500]}")
     return payload
 
 
@@ -344,6 +363,9 @@ def _smoke_ocr_stack(runtime_root: Path) -> dict[str, Any]:
                 raise RuntimeError(f"ocrmypdf exited with code {exit_code}")
             if not output_pdf.is_file() or output_pdf.stat().st_size == 0:
                 raise RuntimeError("ocrmypdf did not create an output PDF")
+            pages = PdfReader(output_pdf).pages
+            if len(pages) != 1 or _PAGE_TEXT not in " ".join(pages[0].extract_text().split()):
+                raise RuntimeError("OCR output is missing the searchable fictional text.")
     finally:
         os.environ.clear()
         os.environ.update(previous)
@@ -480,10 +502,27 @@ def build_inventory(runtime_root: Path, *, feature_tier: str | None = None) -> l
         _ensure_required_paths(runtime_root, definition.required_paths)
         runtime_files = _collect_runtime_files(runtime_root, definition.path_markers)
         runtime_import_ok, import_cost_ms, import_detail = _measure_import(definition.module_name)
+        frozen_worker = definition.smoke_group in {"presidio_stack", "docling"}
         if definition.smoke_group not in smoke_results:
             smoke_handler = SMOKE_HANDLERS[definition.smoke_group]
             started = time.perf_counter()
-            result = smoke_handler(runtime_root)
+            try:
+                if frozen_worker:
+                    executable = runtime_root / "MaineFamilyLawLLM.exe"
+                    if executable.is_symlink() or not executable.is_file():
+                        raise RuntimeError("Missing or linked frozen document worker.")
+                    runtime_digest = sha256_file(executable)
+                result = smoke_handler(runtime_root)
+                if frozen_worker:
+                    if executable.is_symlink() or sha256_file(executable) != runtime_digest:
+                        raise RuntimeError("Frozen document worker changed during qualification.")
+                    result["runtime_sha256"] = runtime_digest
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError, ImportError) as exc:
+                # A worker result never overrides a failed process exit. Retain
+                # every independent failure in this build, with no retry or
+                # second freeze just to discover the next failed engine.
+                print(f"Engine probe failed ({definition.smoke_group}): {str(exc)[:500]}", flush=True)
+                result = {"status": "fail", "error": type(exc).__name__}
             result["duration_ms"] = round((time.perf_counter() - started) * 1000)
             smoke_results[definition.smoke_group] = result
         smoke = smoke_results[definition.smoke_group]
@@ -511,7 +550,10 @@ def build_inventory(runtime_root: Path, *, feature_tier: str | None = None) -> l
                 },
                 "offline_functional_smoke_result": {
                     **smoke,
-                    "execution_level": "build_python_environment_with_staged_assets_not_frozen_executable",
+                    "execution_level": (
+                        "frozen_document_worker" if frozen_worker
+                        else "build_python_environment_with_staged_assets_not_frozen_executable"
+                    ),
                     "frozen_inference_certified": False,
                 },
                 "startup_cost_ms": import_cost_ms,

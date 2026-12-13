@@ -1,7 +1,61 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import zipfile
+
+import pytest
 from pathlib import Path
+
+
+def test_profile_isolation_does_not_inherit_developer_assets(tmp_path, monkeypatch):
+    from maine_family_law_llm.install_lifecycle_qualification import _profile_environment
+    keys = ("MFL_RUNTIME_ROOT", "MFL_CASE_LIBRARY_PATH", "MFL_DOCLING_ARTIFACTS_PATH", "PYTHONPATH",
+            "MAINE_MATTER_STORE_KEY", "MAINE_FAST_INTERCHANGE_WORKER_TOKEN", "MFL_PROJECT_ROOT")
+    for key in keys:
+        monkeypatch.setenv(key, "not-a-qualification-input")
+    env = _profile_environment(tmp_path)
+    assert not set(keys).intersection(env)
+    assert env["TMPDIR"] == env["LOCALAPPDATA"] == str(tmp_path)
+
+
+def test_installed_probe_requires_isolation_registration_and_exact_assets(tmp_path, monkeypatch):
+    from maine_family_law_llm import installed_runtime as runtime
+    from maine_family_law_llm.version import APP_EXECUTABLE_NAME, PACKAGE_VERSION
+
+    root = tmp_path / "installed"
+    root.mkdir()
+    bundle = tmp_path / "fictional.msix"
+    with zipfile.ZipFile(bundle, "w") as archive:
+        manifest = root / "AppxManifest.xml"
+        manifest.write_text(f'<Package><Identity Name="{runtime.DEFAULT_PACKAGE_NAME}" '
+                            f'Version="{PACKAGE_VERSION}" ProcessorArchitecture="x64" Publisher="CN=Fictional"/></Package>')
+        archive.write(manifest, manifest.name)
+        for file in [APP_EXECUTABLE_NAME, "store/data.dat"]:
+            target = root / file
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(b"fixture")
+            archive.write(target, file)
+    digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    resolution = runtime.InstalledRuntimeResolution(
+        runtime.DEFAULT_PACKAGE_NAME, "fixture", str(root), PACKAGE_VERSION,
+        str(root / APP_EXECUTABLE_NAME), "appx_package", True)
+    monkeypatch.setattr(runtime, "resolve_installed_runtime_executable", lambda: resolution)
+    monkeypatch.setattr(runtime, "query_package_registration", lambda: {
+        "PackageFullName": "fixture", "Publisher": "CN=Fictional", "Version": PACKAGE_VERSION,
+        "InstallLocation": str(root), "SignatureKind": "Developer"})
+    with pytest.raises(ValueError, match="isolated"):
+        runtime.require_installed_candidate(bundle, digest, isolated=False)
+    with pytest.raises(ValueError, match="digest"):
+        runtime.require_installed_candidate(bundle, "0" * 64, isolated=True)
+    assert runtime.require_installed_candidate(bundle, digest, isolated=True) == resolution
+    assert resolution.as_dict()["source"] == "appx_package"
+    (root / "store/data.dat").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="payload"):
+        runtime.require_installed_candidate(bundle, digest, isolated=True)
+    monkeypatch.setattr(runtime, "resolve_installed_runtime_executable", lambda: None)
+    with pytest.raises(ValueError, match="registration"):
+        runtime.require_installed_candidate(bundle, digest, isolated=True)
 
 from maine_family_law_llm.install_lifecycle_qualification import (
     _build_prior_profile_fixtures,

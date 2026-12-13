@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from test_workbench_client import working_client
 
 from maine_family_law_llm import api as api_module
 
@@ -64,7 +65,7 @@ def _rows() -> list[dict[str, object]]:
 def _client(monkeypatch, case_root: Path) -> TestClient:
     monkeypatch.setattr(api_module, "active_case_root", lambda: case_root)
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _root: _rows())
-    return TestClient(api_module.app)
+    return working_client(api_module)
 
 
 def test_v620_review_workbench_builds_timeline_claims_coverage_ledger_and_exports(monkeypatch, tmp_path: Path) -> None:
@@ -226,12 +227,12 @@ def test_v620_review_workbench_is_matter_scoped(monkeypatch, tmp_path: Path) -> 
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _root: _rows())
 
     monkeypatch.setattr(api_module, "active_case_root", lambda: case_a)
-    client_a = TestClient(api_module.app)
+    client_a = working_client(api_module)
     assert client_a.post("/api/timeline/build", json={"selected_record_ids": ["ORDER-1", "EMAIL-1"]}).status_code == 200
     assert client_a.get("/api/timeline").json()["timeline"]["events"]
 
     monkeypatch.setattr(api_module, "active_case_root", lambda: case_b)
-    client_b = TestClient(api_module.app)
+    client_b = working_client(api_module)
     assert client_b.get("/api/timeline").json()["timeline"]["events"] == []
     assert client_b.get("/api/evidence/review-history").json()["history"] == []
 
@@ -269,7 +270,7 @@ def test_timeline_cancellation_is_immediate_for_exactly_500_records(monkeypatch,
     ]
     monkeypatch.setattr(api_module, "active_case_root", lambda: case_root)
     monkeypatch.setattr(api_module, "load_case_search_records", lambda _root: records)
-    client = TestClient(api_module.app)
+    client = working_client(api_module)
 
     response = client.post("/api/timeline/build", json={"cancel_requested": True})
 

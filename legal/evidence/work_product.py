@@ -24,7 +24,7 @@ from typing import Any, Iterable, Sequence
 from legal.matter.consistency_review import SourceText, find_cross_document_conflicts
 
 SCHEMA_VERSION = "evidence_work_product_v1"
-ALGORITHM_VERSION = "v5.10.0"
+ALGORITHM_VERSION = "v5.10.1"
 WORK_PRODUCT_FOLDER = "19_EVIDENCE_WORK_PRODUCT"
 MAX_RECORDS = 10_000
 MAX_TOTAL_TEXT_CHARS = 30_000_000
@@ -54,8 +54,6 @@ _ENFORCEMENT_TERMS = (
     "contempt", "enforce", "enforcement", "noncompliance", "non-compliance", "violation",
     "order", "arrears", "past due", "failed to", "refused to", "did not comply",
 )
-_ASSERTION_ALLEGATION = ("allege", "assert", "claims", "states that", "reported", "accused")
-_ASSERTION_COURT = ("the court finds", "court found", "the court orders", "it is ordered", "judgment", "decree")
 _DATE_CUES = {
     "hearing_date": ("hearing", "trial", "conference", "mediation"),
     "service_date": ("served", "service", "summons", "received notice"),
@@ -167,10 +165,12 @@ def _clean_text(value: Any, *, limit: int = MAX_RECORD_TEXT_CHARS) -> str:
 
 
 def _record_text(row: dict[str, Any]) -> tuple[str, str]:
-    for key in ("text", "derived_text", "content", "text_excerpt", "snippet"):
+    for key in ("text_content", "text", "derived_text", "content", "text_excerpt", "snippet"):
         value = row.get(key)
+        if key == "text_excerpt" and str(value or "").startswith("Inventory-only ") and not row.get("text_content"):
+            continue
         if isinstance(value, str) and value.strip():
-            return _clean_text(value), key
+            return value[:MAX_RECORD_TEXT_CHARS], key
     return "", "none"
 
 
@@ -186,9 +186,11 @@ def _normalize_date(value: str) -> str:
 
 def _sentence_rows(text: str) -> Iterable[tuple[str, int, int]]:
     for match in _SENTENCE_RE.finditer(text):
-        value = " ".join(match.group(0).split())
+        raw = match.group(0)
+        value = raw.strip()
         if value:
-            yield value, match.start(), match.end()
+            start = match.start() + len(raw) - len(raw.lstrip())
+            yield value, start, start + len(value)
 
 
 def _tokens(value: str) -> set[str]:
@@ -204,13 +206,11 @@ def _tokens(value: str) -> set[str]:
     return output
 
 
-def _assertion_type(sentence: str) -> str:
-    lowered = sentence.casefold()
-    if any(term in lowered for term in _ASSERTION_COURT):
-        return "court_or_order_language"
-    if any(term in lowered for term in _ASSERTION_ALLEGATION):
-        return "allegation_or_party_statement"
-    return "record_statement"
+def _assertion_type(sentence: str, source_type: str = "") -> str:
+    from legal.evidence.review_workbench import _assertion_classification
+
+    return {"found": "court_or_order_language", "alleged": "allegation_or_party_statement",
+            "observed": "record_statement"}[_assertion_classification(sentence, source_type)]
 
 
 def _date_type(sentence: str) -> str:
@@ -229,6 +229,8 @@ def _record_rows(records: Sequence[dict[str, Any]], selected_ids: set[str]) -> t
     warnings: list[str] = []
     seen: set[str] = set()
     total_chars = 0
+    if len(records) > MAX_RECORDS:
+        warnings.append(f"record_limit_unprocessed:{len(records) - MAX_RECORDS}")
     for raw in records[:MAX_RECORDS]:
         if not isinstance(raw, dict):
             continue
@@ -238,6 +240,8 @@ def _record_rows(records: Sequence[dict[str, Any]], selected_ids: set[str]) -> t
         if selected_ids and evidence_id not in selected_ids and str(raw.get("parent_evidence_id") or "") not in selected_ids:
             continue
         text, text_field = _record_text(raw)
+        if text and len(raw[text_field]) > len(text):
+            warnings.append(f"record_text_truncated:{evidence_id}")
         if not text:
             warnings.append(f"record_text_unavailable:{evidence_id}")
         if total_chars + len(text) > MAX_TOTAL_TEXT_CHARS:
@@ -276,6 +280,8 @@ def _record_rows(records: Sequence[dict[str, Any]], selected_ids: set[str]) -> t
 
 
 def _timeline(records: Sequence[dict[str, Any]], focus_terms: Sequence[str]) -> list[dict[str, Any]]:
+    from legal.evidence.review_workbench import _assertion_flags
+
     events: list[dict[str, Any]] = []
     seen: set[str] = set()
     focus = [term.casefold() for term in focus_terms if term]
@@ -296,7 +302,8 @@ def _timeline(records: Sequence[dict[str, Any]], focus_terms: Sequence[str]) -> 
                     "displayed_date": date_match.group(0),
                     "date_type": _date_type(sentence),
                     "description": sentence[:2_000],
-                    "assertion_type": _assertion_type(sentence),
+                    "assertion_type": _assertion_type(sentence, record["source_type"]),
+                    "assertion_flags": _assertion_flags(sentence),
                     "source": {
                         "evidence_id": record["evidence_id"],
                         "title": record["title"],
@@ -304,10 +311,12 @@ def _timeline(records: Sequence[dict[str, Any]], focus_terms: Sequence[str]) -> 
                         "source_hash": record["source_hash"],
                         "page_number": record["page_number"],
                         "span_start": start,
-                        "span_end": end,
+                        "span_end": min(end, start + 2_000),
+                        "offset_unit": "unicode_code_point",
+                        "end_exclusive": True,
                         "span_basis": record["span_basis"],
                     },
-                    "confidence": 0.9 if record["text_field"] in {"text", "derived_text", "content"} else 0.65,
+                    "confidence": 0.9 if record["text_field"] in {"text_content", "text", "derived_text", "content"} else 0.65,
                     "review_required": True,
                     "does_not_prove": "The indexed record states or displays this date; that alone does not prove the event occurred as described.",
                 })
@@ -332,7 +341,7 @@ def _contempt_ledger(records: Sequence[dict[str, Any]], timeline: Sequence[dict[
             span = {
                 "text": sentence[:2_000],
                 "span_start": start,
-                "span_end": end,
+                "span_end": min(end, start + 2_000),
                 "span_basis": record["span_basis"],
                 "page_number": record["page_number"],
             }
@@ -626,8 +635,10 @@ class EvidenceWorkProductStore:
         selected_evidence_ids: Sequence[str] | None = None,
         focus_terms: Sequence[str] | None = None,
         activate: bool = True,
+        persist: bool = True,
     ) -> EvidenceWorkProductResult:
-        self._ensure_root()
+        if persist:
+            self._ensure_root()
         selected = {str(item).strip()[:256] for item in (selected_evidence_ids or []) if str(item).strip()}
         focus = []
         seen_focus: set[str] = set()
@@ -665,7 +676,7 @@ class EvidenceWorkProductStore:
         receipt_path = build_root / "evidence-work-product-receipt.json"
         html_path = build_root / "evidence-work-product.html"
 
-        if build_root.exists():
+        if persist and build_root.exists():
             verification = self.verify(build_id)
             if verification["status"] != "pass":
                 raise EvidenceWorkProductError("immutable_work_product_collision", "An existing work-product build failed verification.", status_code=409)
@@ -709,6 +720,8 @@ class EvidenceWorkProductStore:
         packet["missing_record_checklist"] = _missing_records(safe_records, timeline, ledger, contradictions)
         packet["summary"] = _summary(packet)
         packet["packet_sha256"] = _sha_bytes(_canonical_json({key: value for key, value in packet.items() if key != "packet_sha256"}))
+        if not persist:
+            return EvidenceWorkProductResult("pass", build_id, packet, warnings=warnings)
 
         staging = self._contained(self.builds / f".{build_id}.{secrets.token_hex(8)}.staging")
         try:

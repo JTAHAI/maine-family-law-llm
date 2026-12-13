@@ -22,12 +22,94 @@ def inventory_module():
     return module
 
 
+def test_frozen_docling_requires_its_symbol_table(tmp_path):
+    inventory = inventory_module()
+    docling = next(d for d in inventory.ENGINE_DEFINITIONS if d.package_name == "docling")
+    (tmp_path / "store/docling/models").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="unimathsymbols"):
+        inventory._ensure_required_paths(tmp_path, docling.required_paths)
+
+
+def test_full_docling_pack_keeps_torch_runtime_helpers_not_internal_test_suites(tmp_path):
+    source = (ROOT / "store/pyinstaller/maine_family_law_llm.spec").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "torch_runtime_modules"]
+    assert len(functions) == 1
+    scope = {"Path": Path}
+    exec(compile(ast.Module(functions, type_ignores=[]), "<torch runtime selection>", "exec"), scope)
+    allowed = ("__init__", "common_dtype", "logging_tensor", "composite_compliance",
+               "distributed/__init__", "distributed/fake_pg")
+    for rel in (*allowed, "optests/__init__", "optests/generate_tests", "common_utils",
+                "distributed/test_runner", "new_test_module"):
+        path = tmp_path / (rel + ".py")
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("raise AssertionError('do not import the training stack')", encoding="utf-8")
+    keep, exclude = scope["torch_runtime_modules"](tmp_path)
+    prefix = "torch.testing._internal"
+    assert set(keep) == {(prefix + "." + name.replace("/", ".")).removesuffix(".__init__") for name in allowed}
+    assert not any(v == blocked or v.startswith(blocked + ".") for v in keep for blocked in exclude)
+    for suffix in ("optests", "common_utils", "distributed.test_runner", "new_test_module"):
+        assert prefix + "." + suffix in exclude
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="common_dtype"):
+        scope["torch_runtime_modules"](empty)
+
+
+def test_windowless_docling_initializes_torch_once_before_conversion(tmp_path, monkeypatch):
+    from legal.document_intelligence import worker
+
+    seen = []
+    monkeypatch.setattr(worker, "__import__", seen.append, raising=False)
+
+    def convert(path):
+        assert sys.stderr.writable() and sys.stdout.writable()
+        assert seen == ["torch"]
+        return {"status": "pass"}
+
+    monkeypatch.setattr(worker, "_docling", convert)
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    assert worker._frozen_docling(tmp_path)["status"] == "pass"
+    assert sys.stdout is None and sys.stderr is None
+
+    def fail(name):
+        seen.append(name)
+        raise ImportError("missing runtime component")
+
+    monkeypatch.setattr(worker, "__import__", fail)
+    result = worker._frozen_docling(tmp_path)
+    assert result["status"] == "unavailable" and result["review_required"]
+    assert "torch_initialization:ImportError" in result["error"]
+    assert seen == ["torch", "torch"]
+    assert sys.stdout is None and sys.stderr is None
+
+
+def test_privacy_cpu_worker_blocks_optional_native_stacks_only_in_scope(tmp_path, monkeypatch):
+    from legal.document_intelligence import worker
+
+    for name in ("torch", "transformers"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    def analyze(path):
+        for name in ("torch", "transformers"):
+            with pytest.raises(ModuleNotFoundError):
+                __import__(name)
+        raise RuntimeError("fictional error")
+
+    monkeypatch.setattr(worker, "_presidio_cpu", analyze)
+    with pytest.raises(RuntimeError, match="fictional error"):
+        worker._presidio(tmp_path)
+    assert "torch" not in sys.modules and "transformers" not in sys.modules
+
+
 def test_full_spec_collects_ocr_resources_and_license_notices():
     tree = ast.parse((ROOT / "store/pyinstaller/maine_family_law_llm.spec").read_text())
     collection_loops = [node for node in ast.walk(tree) if isinstance(node, ast.For)
                         and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                                 and call.func.id == "collect_data_files" for call in ast.walk(node))]
     assert any("ocrmypdf" in ast.literal_eval(node.iter) for node in collection_loops)
+    assert any("latex2mathml" in ast.literal_eval(node.iter) for node in collection_loops)
     source = (ROOT / "store/pyinstaller/maine_family_law_llm.spec").read_text()
     for filename in ("NotoSans-OFL-1.1.md", "OCRmyPDF-sRGB-Zlib.md"):
         assert filename in source

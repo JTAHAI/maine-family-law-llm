@@ -370,6 +370,7 @@ class CuratedOllamaReasoningClient(OllamaLocalClient):
         from .task_profiles import task_profile
 
         profile = task_profile(task=capability, model_name=clean_model) if capability else None
+        self._runtime_tag = clean_model
         self.model_binding = {
             "kind": "curated_local_general_reasoning",
             "model_class": "reasoning_4b" if clean_model == "qwen3:4b" else "reasoning_8b",
@@ -379,7 +380,7 @@ class CuratedOllamaReasoningClient(OllamaLocalClient):
             "review_required": True,
             "network_used": False,
             "task": capability,
-            "execution_policy_revision": "qwen-source-review-v8",
+            "execution_policy_revision": "qwen-source-review-v9",
             "output_mode": profile["output_mode"] if profile else "unverified_review",
             "context_tokens": profile["context_tokens"] if profile else 8192,
             "max_prompt_bytes": profile["max_prompt_bytes"] if profile else 5000,
@@ -405,10 +406,17 @@ class CuratedOllamaReasoningClient(OllamaLocalClient):
                 "curated_ollama_inventory_invalid",
                 "The local Qwen inventory could not be verified.",
             )
+        from legal.local_ai.installer import resolved_tag
+        inventory = {
+            str(row.get("name") or row.get("model") or ""):
+                str(row.get("digest") or "").strip().lower().removeprefix("sha256:")
+            for row in models if isinstance(row, dict)
+        }
+        tag = resolved_tag(self.model_name, inventory)
         candidates = [
             row for row in models
             if isinstance(row, dict)
-            and str(row.get("name") or row.get("model") or "") == self.model_name
+            and str(row.get("name") or row.get("model") or "") == tag
         ]
         if len(candidates) != 1:
             raise LocalModelError(
@@ -438,7 +446,7 @@ class CuratedOllamaReasoningClient(OllamaLocalClient):
             )
         identity = {
             "schema_version": "ollama_local_artifact_identity_v1",
-            "tag": self.model_name,
+            "tag": tag,
             "digest": digest,
             "size_bytes": size,
             "modified_at": str(row.get("modified_at") or "")[:128] or None,
@@ -448,6 +456,7 @@ class CuratedOllamaReasoningClient(OllamaLocalClient):
         identity["identity_sha256"] = sha256(
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
+        self._runtime_tag = tag
         self.model_binding["artifact_identity"] = identity
         self.model_binding["artifact_identity_status"] = "verified_installed_loopback"
         return identity
@@ -478,9 +487,9 @@ class CuratedOllamaReasoningClient(OllamaLocalClient):
             )
         elif self.capability == "evidence_review":
             suffix += (
-                " You may optionally add coverage with one fixed review state for every source when "
-                "you do not select an excerpt. Coverage is an inventory suggestion, not proof that a "
-                "record is irrelevant or that information is absent."
+                " Omit coverage when every record has a quote. Otherwise include coverage for ALL "
+                "references exactly once: use selected_excerpt for EVERY quoted record. Only an "
+                "unquoted record can be not_relevant, insufficient_context or unprocessed."
             )
         return suffix
 
@@ -612,7 +621,7 @@ class CuratedOllamaReasoningClient(OllamaLocalClient):
         body = self._http.post_json(
             "/api/generate",
             {
-                "model": model,
+                "model": self._runtime_tag,
                 # Qwen3's documented non-thinking template. An explicit empty
                 # block also works with installed legacy Ollama templates that
                 # ignore think=False. Reserved source tokens are rejected above.
@@ -642,7 +651,7 @@ class CuratedOllamaReasoningClient(OllamaLocalClient):
             # The run is nevertheless canceled: no completed response can be
             # accepted or rendered after the user cancels it.
             raise LocalModelError("local_model_generation_canceled", "Generation canceled; no answer was accepted.")
-        if str(body.get("model") or "") != model:
+        if str(body.get("model") or "") != self._runtime_tag:
             raise LocalModelError(
                 "curated_ollama_runtime_identity_mismatch",
                 "The local runtime returned a different model identity.",
@@ -780,7 +789,7 @@ class CuratedOllamaReasoningClient(OllamaLocalClient):
 
         self._cancel.set()
         try:
-            self._http.post_json("/api/generate", {"model": self.model_name, "keep_alive": 0, "stream": False})
+            self._http.post_json("/api/generate", {"model": self._runtime_tag, "keep_alive": 0, "stream": False})
         except LocalModelError:
             # The state cancellation is still effective even if the loopback
             # runtime has already stopped or declines an unload request.

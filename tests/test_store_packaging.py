@@ -5,7 +5,10 @@ import os
 import importlib.util
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from xml.etree import ElementTree
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -206,6 +209,45 @@ def test_store_identity_example_matches_reserved_partner_center_values() -> None
     assert identity["package_display_name"] == "Maine Family Law LLM"
 
 
+def test_store_launcher_embeds_the_dpi_aware_windows_manifest() -> None:
+    directory = REPO_ROOT / "store" / "pyinstaller"
+    spec = (directory / "maine_family_law_llm.spec").read_text(encoding="utf-8")
+    assert 'manifest=str(ROOT / "store" / "pyinstaller" / "windows-app.manifest")' in spec
+    manifest = ElementTree.parse(directory / "windows-app.manifest")
+    assert manifest.findtext(".//{*}dpiAwareness") == "PerMonitorV2"
+    assert manifest.findtext(".//{*}longPathAware") == "true"
+    assert manifest.find(".//{*}requestedExecutionLevel").attrib["level"] == "asInvoker"
+
+
+def test_store_essential_dependencies_keep_required_runtime_without_full_tier() -> None:
+    from packaging.requirements import Requirement
+
+    directory = REPO_ROOT / "store" / "pyinstaller"
+    tiers = {}
+    for tier in ("essential", "build"):
+        requirements = (directory / f"requirements-store-{tier}.txt").read_text(encoding="utf-8")
+        tiers[tier] = {
+            req.name.lower(): str(req.specifier) for line in map(str.strip, requirements.splitlines())
+            if line and not line.startswith("#")
+            for req in [Requirement(line)]
+        }
+    for package in ("python-multipart", "psutil", "pypdfium2", "docx-editor", "pyinstaller", "fpdf2", "tzdata"):
+        assert tiers["essential"][package] == tiers["build"][package]
+    for package in ("torch", "python-dateutil", "peft", "docling", "ocrmypdf"):
+        assert package not in tiers["essential"]
+    assert {"peft", "docling", "ocrmypdf"} <= tiers["build"].keys()
+    # The older Docling readers reject Pillow 13. Keep the tested wheels
+    # together so an offline or incremental install cannot retain them.
+    for name, version in {
+        "docling": "2.158.0", "docling-parse": "7.29.1",
+        "docling-core": "2.110.0", "docling-ibm-models": "4.0.5",
+        "rapidocr": "3.9.2", "onnxruntime": "1.32.0",
+        "torch": "2.13.0", "torchvision": "0.28.0", "transformers": "5.14.1",
+        "pillow": "13.0.0",
+    }.items():
+        assert tiers["build"][name] == f"=={version}"
+
+
 def test_asset_generator_builds_required_pngs(tmp_path) -> None:
     from scripts.generate_msix_assets import build_assets
 
@@ -235,6 +277,29 @@ def test_store_smoke_workflow_reports_actual_bundle_boundary(tmp_path, monkeypat
         Path(payload["bundle_root"])
     )
     assert payload["external_data_boundary_verification"] is expected_external
+
+
+@pytest.mark.parametrize("started_now", [True, False])
+def test_store_smoke_request_failure_only_stops_its_own_service(tmp_path, monkeypatch, started_now):
+    from app import store_entrypoint as entry
+    from maine_family_law_llm import case_corpus_builder
+
+    context = SimpleNamespace(runtime_data_root=tmp_path, bundle_root=tmp_path / "bundle")
+    service = SimpleNamespace(url="http://127.0.0.1:8000/", started_now=started_now)
+    stopped = []
+    monkeypatch.setattr(entry, "build_runtime_context", lambda: context)
+    monkeypatch.setattr(entry, "configure_runtime_environment", lambda ctx: ctx)
+    monkeypatch.setattr(case_corpus_builder, "create_sample_case_build", lambda *a, **kw: object())
+    monkeypatch.setattr(entry, "ensure_local_service", lambda ctx: service)
+    monkeypatch.setattr(entry, "stop_local_service", stopped.append)
+
+    def unavailable(*args):
+        raise OSError("synthetic request failure")
+
+    monkeypatch.setattr(entry, "_post_json", unavailable)
+    with pytest.raises(OSError, match="synthetic request failure"):
+        entry._run_smoke_workflow()
+    assert stopped == ([context] if started_now else [])
 
 
 def test_uninstall_script_does_not_delete_user_external_case_folders() -> None:
@@ -400,10 +465,14 @@ def test_store_runtime_includes_multipart_support_for_record_upload_routes() -> 
 
 def test_build_store_runtime_script_stops_existing_packaged_runtime_processes() -> None:
     script = (REPO_ROOT / "scripts" / "build-store-runtime.ps1").read_text(encoding="utf-8")
+    workspace = (REPO_ROOT / "scripts" / "store-build-workspace.ps1").read_text(encoding="utf-8")
     assert "Stop-StoreRuntimeProcesses" in script
     assert 'StartsWith($normalizedRoot' in script
     assert "Stop-Process -Id $process.Id -Force" in script
-    assert "MaineFamilyLawLLM\\build-venvs\\store" in script
+    assert "Get-StoreBuildEnvironment $RepoRoot $FeatureTier" in script
+    assert "MaineFamilyLawLLM\\build-venvs\\store" in workspace
+    assert "$FeatureTier -eq 'full'" in workspace
+    assert "'store-essential'" in workspace
     assert 'Join-Path $RepoRoot ".venv-store-build"' not in script
     assert "Initialize-RepoBuildEnvironment" in script
     assert "-B -m PyInstaller" in script
@@ -475,6 +544,23 @@ def test_store_package_audit_allows_bundled_certifi_ca_bundle() -> None:
     script = (REPO_ROOT / "scripts" / "audit_store_package.py").read_text(encoding="utf-8")
     assert "_internal/certifi/cacert.pem" in script
     assert "_internal/grpc/_cython/_credentials/roots.pem" in script
+
+
+def test_store_staging_removes_pip_origin_metadata_and_audit_rejects_it(tmp_path: Path) -> None:
+    from scripts.audit_store_package import audit_stage
+    from scripts.prepare_msix_staging import _copy_tree
+
+    runtime = tmp_path / "runtime"
+    metadata = runtime / "_internal" / "example-1.0.dist-info"
+    metadata.mkdir(parents=True)
+    (metadata / "direct_url.json").write_text('{"url":"file:///D:/fictional-build/wheel.whl"}')
+    (metadata / "METADATA").write_text("Name: example\nVersion: 1.0\n")
+    assert audit_stage(runtime, [])["blocked_paths"] == ["_internal/example-1.0.dist-info/direct_url.json"]
+
+    stage = tmp_path / "stage"
+    manifest = _copy_tree(runtime, stage)
+    assert [row.package_relative_path for row in manifest] == ["_internal/example-1.0.dist-info/METADATA"]
+    assert audit_stage(stage, [])["status"] == "pass"
 
 
 def test_store_package_audit_allows_only_scoped_public_model_weights(tmp_path) -> None:
@@ -606,6 +692,8 @@ def test_store_runtime_prefetches_real_docling_artifacts() -> None:
     assert "docling-project--docling-layout-heron" in script
     assert "docling-project--docling-models" in script
     assert "with_code_formula=False" in script
+    assert "_bundled_docling_artifacts_available" in script
+    assert 'Join-Path $doclingModelsSourceRoot "*"' not in script
 
 
 def test_whisper_provisioning_uses_host_independent_hash_verification() -> None:

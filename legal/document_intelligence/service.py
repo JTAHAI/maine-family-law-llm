@@ -11,6 +11,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from difflib import SequenceMatcher
@@ -20,10 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from .baseline import extract_baseline_blocks
+from .offline_ocr import rapid_paths
 from .contracts import AdapterStatus
 from .privacy import deterministic_privacy_review, merge_privacy_findings
 from legal.security.secure_temp import SecureTempBroker
-from legal.security.parser_sandbox import ParserSandbox, ParserSandboxError
+from legal.security.parser_sandbox import ParserCancelled, ParserSandbox, ParserSandboxError
 from pypdf import PdfReader
 from maine_family_law_llm.local_corpus_index import local_ocr_engine_status
 
@@ -112,7 +114,7 @@ def _bundled_tesseract_root() -> Path:
 
 def _bundled_docling_artifacts_path() -> Path:
     configured = os.environ.get("MFL_DOCLING_ARTIFACTS_PATH", "").strip()
-    if configured:
+    if configured and not getattr(sys, "frozen", False):
         return Path(configured).expanduser()
     root = _bundle_root()
     for parts in DOCLING_ARTIFACTS_RELATIVE_PATHS:
@@ -127,7 +129,17 @@ def _bundled_presidio_model_available() -> bool:
 
 
 def _bundled_docling_artifacts_available(path: Path) -> bool:
-    return path.is_dir() and all((path / name).is_dir() for name in DOCLING_REQUIRED_MODEL_DIRS)
+    # Empty folders left by an interrupted provisioning run are not a model.
+    layout, tables, _ = (path / name for name in DOCLING_REQUIRED_MODEL_DIRS)
+    files = [layout / "config.json", layout / "preprocessor_config.json", layout / "model.safetensors"]
+    table = tables / "model_artifacts/tableformer/accurate"
+    files.extend([table / "tm_config.json", table / "tableformer_accurate.safetensors"])
+    try:
+        return (_module_available("onnxruntime") and _module_available("rapidocr")
+                and all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in files)
+                and bool(rapid_paths(path)))
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 @contextmanager
@@ -188,7 +200,7 @@ def document_intelligence_status() -> dict[str, Any]:
             license="MIT; individual model licenses must be reviewed separately",
             mode="isolated_subprocess_offline",
             capabilities=("layout", "tables", "reading_order", "structured_blocks"),
-            detail=f"Optional. Offline model artifacts expected at {bundled_docling_artifacts}.",
+            detail="Optional. Requires the complete local layout, table and OCR models.",
         ),
         AdapterStatus(
             adapter_id="presidio",
@@ -265,7 +277,8 @@ def _offline_env() -> dict[str, str]:
     return env
 
 
-def _run_worker(adapter: str, path: Path, *, timeout: int, worker_env: dict[str, str] | None = None) -> dict[str, Any]:
+def _run_worker(adapter: str, path: Path, *, timeout: int, worker_env: dict[str, str] | None = None,
+                cancel: threading.Event | None = None) -> dict[str, Any]:
     started = time.monotonic()
     worker_output_path: Path | None = None
     if getattr(sys, "frozen", False):
@@ -286,30 +299,32 @@ def _run_worker(adapter: str, path: Path, *, timeout: int, worker_env: dict[str,
     else:
         command = [sys.executable, "-m", "legal.document_intelligence.worker", adapter, str(path)]
     try:
-        completed = ParserSandbox(timeout).run(command, env={**_offline_env(), **(worker_env or {})})
-    except subprocess.TimeoutExpired:
+        completed = ParserSandbox(timeout).run(command, env={**_offline_env(), **(worker_env or {})}, cancel=cancel)
+        if worker_output_path is not None:
+            if worker_output_path.is_symlink() or worker_output_path.stat().st_size > 32 * 1024 * 1024:
+                raise ParserSandboxError("worker_output_invalid")
+            stdout = worker_output_path.read_text(encoding="utf-8")
+        else:
+            stdout = completed.stdout or ""
+    except (ParserCancelled, subprocess.TimeoutExpired, ParserSandboxError, OSError, UnicodeError) as exc:
+        status = ("cancelled" if isinstance(exc, ParserCancelled) else
+                  "timeout" if isinstance(exc, subprocess.TimeoutExpired) else
+                  "blocked" if isinstance(exc, ParserSandboxError) else "failed")
+        return {"status": status, "adapter": adapter, "duration_ms": round((time.monotonic() - started) * 1000),
+                "blockers": ["worker_" + status], "review_required": True}
+    finally:
         if worker_output_path is not None:
             worker_output_path.unlink(missing_ok=True)
-        return {"status": "timeout", "adapter": adapter, "duration_ms": round((time.monotonic() - started) * 1000), "review_required": True}
-    except ParserSandboxError:
-        if worker_output_path is not None:
-            worker_output_path.unlink(missing_ok=True)
-        return {"status": "blocked", "adapter": adapter, "blockers": ["parser_sandbox_blocked"], "review_required": True}
-    if worker_output_path is not None:
-        try:
-            stdout = worker_output_path.read_text(encoding="utf-8")[:32 * 1024 * 1024]
-        except OSError:
-            stdout = ""
-        finally:
-            worker_output_path.unlink(missing_ok=True)
-    else:
-        stdout = (completed.stdout or "")[:32 * 1024 * 1024]
     try:
-        payload = json.loads(stdout) if stdout else {}
+        payload = json.loads(stdout)
     except json.JSONDecodeError:
         payload = {"status": "failed", "adapter": adapter, "error": "worker_returned_invalid_json"}
     if not isinstance(payload, dict):
         payload = {"status": "failed", "adapter": adapter, "error": "worker_returned_invalid_payload"}
+    if (payload.get("status") not in ("pass", "failed", "unavailable", "blocked")
+            or payload.get("status") == "pass" and (
+                completed.returncode != 0 or adapter != "pdf_preview" and payload.get("adapter") != adapter)):
+        payload = {"status": "failed", "adapter": adapter, "error": "worker_result_invalid"}
     def sanitize(value: Any) -> Any:
         if isinstance(value, str):
             cleaned = value.replace(str(path), path.name)
@@ -328,7 +343,12 @@ def _run_worker(adapter: str, path: Path, *, timeout: int, worker_env: dict[str,
     payload["duration_ms"] = round((time.monotonic() - started) * 1000)
     payload["return_code"] = completed.returncode
     payload["network_used"] = False
-    payload["stderr_summary"] = sanitize((completed.stderr or "").strip()[:500])
+    # Native parser warnings may contain source paths and document text.
+    payload["stderr_summary"] = "worker_diagnostics_present" if completed.stderr else ""
+    if "error" in payload:
+        payload["error"] = "worker_" + str(payload.get("status", "failed")) if payload.get("status") in {
+            "failed", "unavailable", "blocked"
+        } else "worker_invalid_result"
     payload["review_required"] = True
     return payload
 
@@ -631,6 +651,7 @@ def analyze_document(
     source_hash: str | None = None,
     run_docling: bool = True,
     run_presidio: bool = True,
+    cancel: threading.Event | None = None,
 ) -> dict[str, Any]:
     source = _safe_input(source_path, case_root=case_root)
     data = source.read_bytes()
@@ -656,11 +677,14 @@ def analyze_document(
         if available.get("presidio"):
             with SecureTempBroker(case_root).workspace("presidio") as temporary:
                 text_path = temporary / "document.txt"
-                text_path.write_text(source_text, encoding="utf-8")
-                presidio_result = _run_worker("presidio", text_path, timeout=PRESIDIO_WORKER_TIMEOUT_SECONDS)
+                text_path.write_bytes(source_text.encode("utf-8"))
+                presidio_result = _run_worker("presidio", text_path, timeout=PRESIDIO_WORKER_TIMEOUT_SECONDS,
+                                              **({"cancel": cancel} if cancel is not None else {}))
         else:
             presidio_result = {"status": "unavailable", "adapter": "presidio", "review_required": True}
 
+    if cancel is not None and cancel.is_set():
+        raise DocumentIntelligenceError("privacy_scan_cancelled", "Scan cancelled. No results were saved.", status_code=409)
     privacy = merge_privacy_findings(deterministic, presidio_result)
     docling_blocks = _normalize_external_blocks(docling_result.get("blocks"), actual_hash)
     selected_blocks = docling_blocks if docling_result.get("status") == "pass" and docling_blocks else baseline.get("blocks")
@@ -988,7 +1012,7 @@ def create_redacted_copy(
         if any(item["adapter_id"] == "presidio" and item.get("available") for item in status.get("adapters", [])):
             with SecureTempBroker(case_root).workspace("presidio-redaction") as temporary:
                 text_path = Path(temporary) / "document.txt"
-                text_path.write_text(source_text, encoding="utf-8")
+                text_path.write_bytes(source_text.encode("utf-8"))
                 presidio_result = _run_worker("presidio", text_path, timeout=PRESIDIO_WORKER_TIMEOUT_SECONDS)
     privacy = merge_privacy_findings(deterministic, presidio_result)
     redacted_text, redaction_receipts = _apply_redactions(source_text, list(privacy.get("findings") or []))

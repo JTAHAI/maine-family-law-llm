@@ -16,6 +16,29 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/run-installed-offline-qualification.py"
 
 
+def test_real_detector_provenance_required_even_when_baseline_agrees(runner):
+    from legal.document_intelligence.privacy import merge_privacy_findings
+
+    sample = "Email jane.example@example.com."
+    hit = {"start": 6, "end": 30, "entity_type": "EMAIL_ADDRESS"}
+    baseline = {"findings": [{**hit, "recognizer": "deterministic"}]}
+    for state, offset, expected in (("pass", 6, True), ("pass", 7, False), ("timeout", 6, False)):
+        worker = {"status": state, "findings": [{**hit, "recognizer": "presidio", "start": offset}]}
+        merged = merge_privacy_findings(baseline, worker)
+        assert runner.privacy_verified(merged, sample) is expected
+
+
+def test_docling_requires_page_specific_extraction_not_status_only(runner):
+    result = {"selected_extractor": "docling", "review_required": True, "structured_document": {
+        "docling": {"status": "pass"}, "blocks": [
+            {"text": "First", "page_number": 1, "metadata": {"extractor": "docling"}},
+            {"text": "Second", "page_number": 2, "metadata": {"extractor": "docling"}}]}}
+    assert runner.docling_verified(result, {1: "first", 2: "second"})
+    assert not runner.docling_verified(result, {1: "second"})
+    result["structured_document"]["blocks"][0]["metadata"]["extractor"] = "docling_markdown_fallback"
+    assert not runner.docling_verified(result, {1: "first"})
+
+
 @pytest.mark.parametrize("fault", ["none", "source", "page", "instance", "review", "audit", "hash", "format"])
 def test_pdf_raster_receipt_verification_is_fail_closed(runner, monkeypatch, fault):
     from email.message import Message
@@ -151,6 +174,15 @@ def test_runtime_uses_an_isolated_profile_and_no_visible_helper_window(runner, m
     assert observed["creationflags"] == getattr(runner.subprocess, "CREATE_NO_WINDOW", 0)
 
 
+@pytest.mark.parametrize("args", [[], ["--source", "--isolated-registration"], ["--msix", "sample.msix"],
+                                  ["--source", "--frozen-features-only"]])
+def test_driver_rejects_unscoped_or_mixed_registration(runner, tmp_path, args, monkeypatch):
+    monkeypatch.setattr(runner, "start_runtime", lambda *a, **kw: pytest.fail("unverified launch"))
+    with pytest.raises(SystemExit) as exc:
+        runner.main(["--evidence-root", str(tmp_path), *args])
+    assert exc.value.code == 2
+
+
 def test_prior_qualification_evidence_is_not_overwritten(runner, tmp_path):
     report = tmp_path / "installed-offline-qualification.json"
     report.write_text('{"prior":"failure"}', encoding="utf-8")
@@ -167,12 +199,11 @@ def test_failed_runtime_call_is_persisted_as_blocked(runner, monkeypatch, tmp_pa
         install_location=str(tmp_path), executable_path=str(executable),
         source="explicit_bundled_runtime", available=True)
     process = SimpleNamespace(pid=1, qa_service_instance="fictional",
-                              terminate=lambda: None, wait=lambda **kw: None, kill=lambda: None)
+                              poll=lambda: 0)
     monitor = SimpleNamespace(start=lambda: None, stop=lambda: {
         "sample_count": 1, "external_connection_count": 0, "errors": []})
     monkeypatch.setattr(runner, "_runtime_resolution", lambda _: resolution)
     monkeypatch.setattr(runner, "build_case_fixture", lambda _: [])
-    monkeypatch.setattr(runner.tempfile, "mkdtemp", lambda **kw: str(tmp_path / "fictional"))
     monkeypatch.setattr(runner, "start_runtime", lambda *a, **kw: process)
     monkeypatch.setattr(runner, "RuntimeNetworkMonitor", lambda _: monitor)
     monkeypatch.setattr(runner, "wait_json", lambda *a, **kw: {"status": "ok"})
@@ -191,3 +222,4 @@ def test_failed_runtime_call_is_persisted_as_blocked(runner, monkeypatch, tmp_pa
     assert "qualification_exception:TimeoutError" in report["blockers"]
     assert "must not leak" not in text
     assert report["installed_msix"] is False
+    assert not list(output.glob("mfl-offline-*"))

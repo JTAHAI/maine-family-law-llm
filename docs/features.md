@@ -7,6 +7,7 @@ permalink: /features/
 
 <section class="page-hero"><div class="shell"><h1>What the workbench supports.</h1><p class="lead">Explore the workflow in source v{{ site.release.source_version }}. The release record identifies which Windows candidate was tested.</p></div></section>
 <div class="content-wrap feature-content">
+  <p><strong>Historical acceptance: current package revalidation pending.</strong> These source capabilities are not current Store listing copy. Check the qualification record below for the workflows tested in a specific Windows build.</p>
   <div class="source-lanes">
     <article><h2>Organize records</h2><p>Create or reopen a local matter. Inventory documents, detect duplicates, and preserve original files while working with review copies.</p></article>
     <article><h2>Inspect legal sources</h2><p>Find citations in admitted Maine authority and inspect the cited passage. Missing or stale authority blocks current-law claims.</p></article>

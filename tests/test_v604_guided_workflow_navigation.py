@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from html.parser import HTMLParser
 from pathlib import Path
 
 
@@ -45,12 +46,30 @@ def test_document_workflow_stages_navigate_existing_review_controls() -> None:
     js = (UI_ROOT / "workbench.js").read_text(encoding="utf-8")
 
     assert 'id="document-workspace-stages"' in html
-    for stage in ("compose", "revision", "filing"):
-        assert f'data-document-stage="{stage}"' in html
-        assert f'data-document-stage-target="{stage}"' in html
-    for stage in ("findings", "word"):
-        assert f'data-document-stage="{stage}"' not in html
-        assert f'data-document-stage-target="{stage}" hidden' in html
+    # The six-workflow desktop journey now opens both formerly hidden stages.
+    # Reject duplicate or inert navigation, not the verified forms/Word controls.
+    buttons, targets = [], []
+
+    class StageParser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            fields = dict(attrs)
+            if "data-document-stage" in fields:
+                assert tag == "button" and fields.get("type") == "button"
+                assert not {"hidden", "disabled", "inert"}.intersection(fields)
+                buttons.append(fields["data-document-stage"])
+            if "data-document-stage-target" in fields:
+                assert not {"hidden", "inert"}.intersection(fields)
+                stage = fields["data-document-stage-target"]
+                if stage != "compose":
+                    assert fields.get("tabindex") == "-1"
+                targets.append(stage)
+
+    StageParser().feed(html)
+    assert buttons == targets == ["compose", "revision", "filing", "findings", "word"]
+    for control in ("findings-forms-artifacts", "document-workspace-docx-apply"):
+        assert html.count(f'id="{control}"') == 1
+    assert "guided-form-session-start" in js and "guided-form-session-download" in js
+    assert "target.focus(" in js
 
     assert "function openDocumentWorkspaceStage(stageName)" in js
     assert "target.scrollIntoView" in js

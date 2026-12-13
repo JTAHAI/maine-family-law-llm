@@ -1,0 +1,2 @@
+# An empty context line in a unified diff contains one space.
+disable-external-debug-commands.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof

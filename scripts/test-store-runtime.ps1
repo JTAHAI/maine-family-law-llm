@@ -2,7 +2,8 @@ param(
   [string]$RepoRoot = "",
   [string]$RuntimeRoot = "",
   [string]$EvidenceRoot = "",
-  [int]$SmokeTimeoutMs = 600000
+  [int]$SmokeTimeoutMs = 600000,
+  [string]$BuildPython = ""
 )
 
 Set-StrictMode -Version Latest
@@ -118,7 +119,7 @@ if audit["status"] != "pass" or not audit["exact_regression_resolved"] or not au
 '@
 Set-Content -Path $assetAuditScript -Value $assetAuditPython -Encoding UTF8
 $storeBuildPython = Join-Path $RepoRoot "dist\build-env\store\Scripts\python.exe"
-$pythonExe = if (Test-Path -LiteralPath $storeBuildPython) { $storeBuildPython } else { "python" }
+$pythonExe = if ($BuildPython) { $BuildPython } elseif (Test-Path -LiteralPath $storeBuildPython) { $storeBuildPython } else { "python" }
 & $pythonExe -B $assetAuditScript $runtimeInternal $assetAuditJson
 if ($LASTEXITCODE -ne 0) {
   throw "FOCAF packaged-runtime asset audit failed. See $assetAuditJson"

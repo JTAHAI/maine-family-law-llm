@@ -37,6 +37,11 @@ def is_residue(relative: Path) -> bool:
     return (
         "__pycache__" in parts
         or "tests" in parts
+        or (
+            relative.parent.as_posix() == "_internal/tcl8/8.5"
+            and name.startswith("tcltest-")
+            and name.endswith(".tm")
+        )
         or name.endswith(".pyc")
         or name.endswith(".pyo")
         or ".pyc." in name

@@ -30,7 +30,7 @@ def test_frozen_corpus_ocr_resolves_beside_executable(monkeypatch, tmp_path, mod
     def version_only(command, **kwargs):
         calls.append(command)
         assert kwargs["timeout"] == 15
-        return subprocess.CompletedProcess(command, 0, "tesseract fixture\n", "")
+        return subprocess.CompletedProcess(command, 0, "tesseract fixture\n" if command[1] == "--version" else "eng\n", "")
 
     monkeypatch.setattr(corpus.subprocess, "run", version_only)
     status = corpus.local_ocr_engine_status()
@@ -38,7 +38,31 @@ def test_frozen_corpus_ocr_resolves_beside_executable(monkeypatch, tmp_path, mod
     assert status["pdf_ocr_available"] is True
     assert status["image_ocr_available"] is True
     assert status["network_used"] is False
-    assert calls == [[str(engine), "--version"]]
+    assert calls == [[str(engine), "--version"], [str(engine), "--list-langs"]]
+
+
+@pytest.mark.parametrize("failure", ["exit", "timeout", "wrong_program", "missing_english"])
+def test_frozen_ocr_needs_working_runtime_and_language(monkeypatch, tmp_path, failure):
+    engine = tmp_path / "store/tesseract/tesseract.exe"
+    engine.parent.mkdir(parents=True)
+    engine.write_bytes(b"test")
+    monkeypatch.setattr(corpus.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(corpus.sys, "executable", str(tmp_path / "main.exe"))
+    monkeypatch.setenv("MFL_LOCAL_TESSERACT", "not-a-bundled-program")
+
+    def probe(command, **kw):
+        assert command[0] == str(engine)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(command, 15)
+        stdout = "tesseract 5.5" if command[1] == "--version" else "osd"
+        if failure == "wrong_program":
+            stdout = "other"
+        return subprocess.CompletedProcess(command, int(failure == "exit"), stdout, "")
+
+    monkeypatch.setattr(corpus.subprocess, "run", probe)
+    status = corpus.local_ocr_engine_status()
+    assert not any(status[key] for key in ("available", "image_ocr_available", "pdf_ocr_available"))
+    assert not status["tesseract"] and status["blocker"]
 
 
 def test_frozen_corpus_does_not_discover_ambient_ocr(monkeypatch, tmp_path):

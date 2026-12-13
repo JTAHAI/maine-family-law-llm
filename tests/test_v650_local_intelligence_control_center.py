@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
+from shutil import copyfile
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api.main import app
@@ -16,21 +20,32 @@ def _headers() -> dict[str, str]:
     return {"X-User-Role": "admin", "X-Tenant-Id": "tenant-650"}
 
 
-def test_external_model_store_layout_is_outside_repo_and_creates_control_center_root(tmp_path):
-    layout = external_model_store_layout(tmp_path / "model-store", project_root=ROOT, create=True)
+@pytest.fixture
+def project(tmp_path):
+    root = tmp_path / "product"
+    configs = root / "configs"
+    configs.mkdir(parents=True)
+    for name in ("roles.json", "admission_policy.json", "registry.seed.json"):
+        filename = f"maine_model_{name}"
+        copyfile(ROOT / "configs" / filename, configs / filename)
+    return root
+
+
+def test_external_model_store_layout_is_outside_repo_and_creates_control_center_root(tmp_path, project):
+    layout = external_model_store_layout(tmp_path / "model-store", project_root=project, create=True)
     assert layout.root == (tmp_path / "model-store").resolve()
     assert layout.registry.is_dir()
     assert layout.artifacts.is_dir()
     assert layout.quarantine.is_dir()
 
 
-def test_model_registry_supports_rich_metadata_and_file_backed_admission(tmp_path):
-    catalog = RoleCatalog.from_config(ROOT / "configs" / "maine_model_roles.json")
+def test_model_registry_supports_rich_metadata_and_file_backed_admission(tmp_path, project):
+    catalog = RoleCatalog.from_config(project / "configs" / "maine_model_roles.json")
     registry = ModelRegistry(
         catalog,
-        ROOT / "configs" / "maine_model_admission_policy.json",
+        project / "configs" / "maine_model_admission_policy.json",
         storage_root=tmp_path / "model-store",
-        project_root=ROOT,
+        project_root=project,
     )
     record = ModelAdmissionRecord(
         model_id="local-draft-002",
@@ -64,20 +79,20 @@ def test_model_registry_supports_rich_metadata_and_file_backed_admission(tmp_pat
     assert (tmp_path / "model-store" / "registry" / "registry.json").exists()
     loaded = ModelRegistry(
         catalog,
-        ROOT / "configs" / "maine_model_admission_policy.json",
+        project / "configs" / "maine_model_admission_policy.json",
         storage_root=tmp_path / "model-store",
-        project_root=ROOT,
+        project_root=project,
     )
     assert loaded.get_record("local-draft-002").display_name == "Local Draft Generator"
     assert loaded.get_record("local-draft-002").supports_cancellation is True
 
 
-def test_model_control_center_reports_hardware_and_safe_fallback(tmp_path):
+def test_model_control_center_reports_hardware_and_safe_fallback(tmp_path, project):
     center = ModelControlCenter(
-        project_root=ROOT,
-        role_catalog_path=ROOT / "configs" / "maine_model_roles.json",
-        admission_policy_path=ROOT / "configs" / "maine_model_admission_policy.json",
-        registry_seed_path=ROOT / "configs" / "maine_model_registry.seed.json",
+        project_root=project,
+        role_catalog_path=project / "configs" / "maine_model_roles.json",
+        admission_policy_path=project / "configs" / "maine_model_admission_policy.json",
+        registry_seed_path=project / "configs" / "maine_model_registry.seed.json",
         store_root=tmp_path / "model-store",
     )
 
@@ -91,8 +106,8 @@ def test_model_control_center_reports_hardware_and_safe_fallback(tmp_path):
     assert summary.registry["model_count"] >= 1
 
 
-def test_model_control_center_routes_and_api_surface_are_registered(monkeypatch, tmp_path):
-    monkeypatch.setenv("MFL_PROJECT_ROOT", str(ROOT))
+def test_model_control_center_routes_and_api_surface_are_registered(monkeypatch, tmp_path, project):
+    monkeypatch.setenv("MFL_PROJECT_ROOT", str(project))
     monkeypatch.setenv("MFL_MODEL_STORE_ROOT", str(tmp_path / "model-store"))
     client = TestClient(app)
 
@@ -123,3 +138,36 @@ def test_model_store_root_rejects_repo_internal_paths():
         assert exc.code in {"external_root_inside_source_repo", "model_store_inside_forbidden_root"}
     else:  # pragma: no cover - defensive
         raise AssertionError("repo-internal model store paths must be refused")
+
+
+def test_default_model_store_is_checked_before_creation(monkeypatch, tmp_path):
+    project = tmp_path / "product"
+    project.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: project))
+    with pytest.raises(ModelStoreRootError, match="external_root_inside_source_repo"):
+        resolve_external_model_root(None, project_root=project, create=True)
+    assert not (project / ".codex").exists()
+
+
+def test_model_store_refuses_protected_directory_before_creation(tmp_path):
+    project = tmp_path / "product"
+    destination = tmp_path / "private-matter" / "model-store"
+    with pytest.raises(ModelStoreRootError, match="forbidden directory"):
+        resolve_external_model_root(destination, project_root=project, create=True)
+    assert not destination.parent.exists()
+
+
+def test_model_store_does_not_create_directories_across_linked_ancestor(tmp_path):
+    project = tmp_path / "product"
+    target = tmp_path / "external"
+    target.mkdir()
+    link = tmp_path / "linked"
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True)
+    with pytest.raises(ModelStoreRootError, match="cannot be links or reparse points"):
+        resolve_external_model_root(link / "model-store", project_root=project, create=True)
+    assert not (target / "model-store").exists()

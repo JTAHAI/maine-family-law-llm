@@ -9,7 +9,9 @@ from fastapi.testclient import TestClient
 
 from legal.documents.docx_engine import engine_status, list_docx_paragraphs
 from legal.documents.workspace import (
+    commit_revision,
     create_document,
+    propose_revision,
     save_imported_source,
     structured_diff,
     verify_audit_chain,
@@ -105,6 +107,12 @@ def test_pass71_import_track_comment_reimport_and_compare_through_canonical_api(
         reimported_text,
     )
     assert comparison["changes_count"] >= 1
+    proposal = propose_revision(root, document_id, content="New fictional draft revision.",
+                                base_revision_id=created.json()["document"]["current_revision_id"])
+    commit_revision(root, document_id, revision_id=proposal["revision_id"], confirmed=True,
+                    confirmation_token=proposal["confirmation_token"])
+    stale = client.get(payload["download_url"])
+    assert stale.status_code == 409 and stale.json()["detail"] == "tracked_docx_revision_changed"
     assert verify_audit_chain(root)["valid"] is True
 
 

@@ -6,8 +6,10 @@ from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Request
 
-from app.api.security import review_response
+from app.api.security import require_local_operator, review_response
 from legal.model_orchestration import AdaptiveRuntimePlanner, ModelControlCenter
+from legal.model_orchestration.hardware import profile_hardware
+from legal.model_orchestration.store import ModelStoreRootError
 from legal.security.local_request_firewall import evaluate_local_request
 from maine_family_law_llm.prose_sentinel import prepare_training_admission
 from maine_family_law_llm.runtime_kernel import ACTIVE_STATUSES, get_runtime_kernel
@@ -44,13 +46,19 @@ def _project_root() -> Path:
 def _center() -> ModelControlCenter:
     project_root = _project_root()
     model_store_root = os.environ.get("MFL_MODEL_STORE_ROOT") or None
-    return ModelControlCenter(
-        project_root=project_root,
-        role_catalog_path=project_root / "configs" / "maine_model_roles.json",
-        admission_policy_path=project_root / "configs" / "maine_model_admission_policy.json",
-        registry_seed_path=project_root / "configs" / "maine_model_registry.seed.json",
-        store_root=model_store_root,
-    )
+    try:
+        return ModelControlCenter(
+            project_root=project_root,
+            role_catalog_path=project_root / "configs" / "maine_model_roles.json",
+            admission_policy_path=project_root / "configs" / "maine_model_admission_policy.json",
+            registry_seed_path=project_root / "configs" / "maine_model_registry.seed.json",
+            store_root=model_store_root,
+        )
+    except (ModelStoreRootError, OSError, ValueError, TypeError, KeyError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "model_control_unavailable", "review_required": True},
+        ) from exc
 
 
 def _sanitize_payload(value: Any) -> Any:
@@ -102,9 +110,10 @@ def import_model(
     payload: dict,
     request: Request,
     x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     _enforce_local_request(request)
-    _require_role(x_user_role, admin_only=True)
+    require_local_operator(request, role=x_user_role, tenant_id=x_tenant_id, lane="model")
     result = _center().import_model(payload)
     return review_response("POST /api/models/import", "import_model", _sanitize_payload(result))
 
@@ -129,6 +138,7 @@ def sentinel_training_admission(
     payload: dict,
     request: Request,
     x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     """Hash source cards for human review before a separate local model workflow.
 
@@ -139,7 +149,7 @@ def sentinel_training_admission(
     """
 
     _enforce_local_request(request)
-    _require_role(x_user_role, admin_only=True)
+    require_local_operator(request, role=x_user_role, tenant_id=x_tenant_id, lane="model")
     source_cards = payload.get("source_cards", [])
     if not isinstance(source_cards, list):
         raise HTTPException(status_code=422, detail="sentinel_source_cards_must_be_a_list")
@@ -160,9 +170,10 @@ def benchmark_model(
     payload: dict,
     request: Request,
     x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     _enforce_local_request(request)
-    _require_role(x_user_role, admin_only=True)
+    require_local_operator(request, role=x_user_role, tenant_id=x_tenant_id, lane="model")
     result = _center().benchmark_model(model_id, payload)
     return review_response(
         "POST /api/models/{model_id}/benchmark", "benchmark_model", _sanitize_payload(result)
@@ -175,9 +186,10 @@ def admit_model(
     payload: dict,
     request: Request,
     x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     _enforce_local_request(request)
-    _require_role(x_user_role, admin_only=True)
+    require_local_operator(request, role=x_user_role, tenant_id=x_tenant_id, lane="model")
     result = _center().admit_model(model_id, payload)
     return review_response(
         "POST /api/models/{model_id}/admit", "admit_model", _sanitize_payload(result)
@@ -190,9 +202,10 @@ def reject_model(
     payload: dict,
     request: Request,
     x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     _enforce_local_request(request)
-    _require_role(x_user_role, admin_only=True)
+    require_local_operator(request, role=x_user_role, tenant_id=x_tenant_id, lane="model")
     result = _center().reject_model(model_id, payload)
     return review_response(
         "POST /api/models/{model_id}/reject", "reject_model", _sanitize_payload(result)
@@ -205,9 +218,10 @@ def quarantine_model(
     payload: dict,
     request: Request,
     x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     _enforce_local_request(request)
-    _require_role(x_user_role, admin_only=True)
+    require_local_operator(request, role=x_user_role, tenant_id=x_tenant_id, lane="model")
     result = _center().quarantine_model(model_id, payload)
     return review_response(
         "POST /api/models/{model_id}/quarantine", "quarantine_model", _sanitize_payload(result)
@@ -234,9 +248,10 @@ def cancel_model(
     payload: dict,
     request: Request,
     x_user_role: str | None = Header(default=None, alias="X-User-Role"),
+    x_tenant_id: str | None = Header(default=None, alias="X-Tenant-Id"),
 ):
     _enforce_local_request(request)
-    _require_role(x_user_role, admin_only=True)
+    require_local_operator(request, role=x_user_role, tenant_id=x_tenant_id, lane="model")
     result = _center().cancel_model(model_id, payload)
     return review_response(
         "POST /api/models/{model_id}/cancel", "cancel_model", _sanitize_payload(result)
@@ -249,7 +264,7 @@ def hardware_profile(
 ):
     _enforce_local_request(request)
     _require_role(x_user_role)
-    payload = _center().refresh_hardware()
+    payload = profile_hardware(_project_root()).as_dict()
     return review_response(
         "GET /api/hardware/profile", "hardware_profile", _sanitize_payload(payload)
     )

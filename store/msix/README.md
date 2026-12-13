@@ -20,3 +20,9 @@ This directory contains the source-controlled Microsoft Store packaging material
 ## Identity handling
 
 Do not commit real signing materials. If you need to target a different Partner Center account, copy `identity.example.json` to `identity.local.json`, update the values for that account, and keep the local file untracked.
+
+Once a package is uploaded, keep the exact MSIX and its SHA-256. Retry with
+the same file if the payload did not change. If the payload changes, bump the
+product and manifest version together before building a replacement. Renaming
+the MSIX does not change its Store identity. The packager refuses to overwrite
+an existing MSIX of the same version in the output directory.

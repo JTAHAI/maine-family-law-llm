@@ -47,17 +47,7 @@ function Stop-StoreRuntimeProcesses([string]$RuntimeRootPath) {
 }
 
 function Resolve-TesseractRoot {
-  $candidates = @(
-    "C:\Program Files\Tesseract-OCR",
-    "C:\Program Files (x86)\Tesseract-OCR",
-    (Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "Programs\Tesseract-OCR")
-  )
-  foreach ($candidate in $candidates) {
-    if (Test-Path -LiteralPath (Join-Path $candidate "tesseract.exe")) {
-      return $candidate
-    }
-  }
-  throw "Bundled Tesseract source was not found on this build machine."
+  return (& (Join-Path $PSScriptRoot "provision-tesseract-engine.ps1") -Offline:$Offline)
 }
 
 function Copy-TesseractRuntime([string]$SourceRoot, [string]$DestinationRoot) {
@@ -96,6 +86,8 @@ function Copy-TesseractRuntime([string]$SourceRoot, [string]$DestinationRoot) {
     }
     Copy-Item -LiteralPath $source -Destination (Join-Path $destinationData $directory) -Recurse -Force
   }
+
+  Copy-Item -LiteralPath (Join-Path $SourceRoot "licenses") -Destination (Join-Path $DestinationRoot "licenses") -Recurse -Force
 
   foreach ($required in @(
     "tesseract.exe",
@@ -161,21 +153,16 @@ $null = Initialize-RepoBuildEnvironment $RepoRoot
 $basePython = Resolve-Python $PythonExe
 # New dependencies stay under ignored dist, never in the shipped source/payload.
 # Offline builds may consume an existing external environment read-only.
-$venvRoot = Resolve-RepoBuildDirectory (Join-Path $RepoRoot "dist\build-env\store") $RepoRoot
+$venvRoot = Get-StoreBuildEnvironment $RepoRoot $FeatureTier ([bool]$Offline)
 Assert-SeparateBuildDirectories $OutputRoot $venvRoot
-$legacyVenvRoot = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "MaineFamilyLawLLM\build-venvs\store"
-if ($Offline -and -not (Test-Path -LiteralPath (Join-Path $venvRoot "Scripts\python.exe"))) {
-  $venvRoot = $legacyVenvRoot
-}
 $venvPython = Join-Path $venvRoot "Scripts\python.exe"
-$requirementsPath = Join-Path $RepoRoot "store\pyinstaller\requirements-store-build.txt"
+$requirementsFile = if ($FeatureTier -eq 'essential') { 'requirements-store-essential.txt' } else { 'requirements-store-build.txt' }
+$requirementsPath = Join-Path $RepoRoot "store\pyinstaller\$requirementsFile"
 $specPath = Join-Path $RepoRoot "store\pyinstaller\maine_family_law_llm.spec"
 $pyiDistRoot = Join-Path $OutputRoot "pyinstaller"
 $pyiWorkRoot = Join-Path $OutputRoot "build"
 $runtimeRoot = Join-Path $OutputRoot "runtime"
 $specialistValidationPath = Join-Path $buildTemp "bundled-specialist-validation.json"
-
-Stop-StoreRuntimeProcesses $runtimeRoot
 
 if (-not (Test-Path -LiteralPath $venvPython)) {
   if ($Offline) { throw "Offline build requires an existing provisioned Store build environment." }
@@ -187,8 +174,10 @@ if (-not (Test-Path -LiteralPath $venvPython)) {
 }
 
 if (-not $SkipDependencyInstall -and -not $Offline) {
-  & $venvPython -m pip install --upgrade pip
+  & $venvPython -m pip install --upgrade "pip>=26.2"
+  if ($LASTEXITCODE -ne 0) { throw "Store pip provisioning failed." }
   & $venvPython -m pip install -r $requirementsPath
+  if ($LASTEXITCODE -ne 0) { throw "Store dependency provisioning failed." }
   if ($FeatureTier -eq "full") {
     Ensure-SpacyModel $venvPython
   }
@@ -205,6 +194,8 @@ if ($Offline) {
 
 & $venvPython -B (Join-Path $RepoRoot "scripts\check-dependency-security.py") --include-build --strict-optional
 if ($LASTEXITCODE -ne 0) { throw "Store dependency security floors failed; no runtime was built." }
+
+Stop-StoreRuntimeProcesses $runtimeRoot
 
 if ($SpecialistPackRoot) {
   if ($FeatureTier -ne "full") {
@@ -309,7 +300,38 @@ if ($FeatureTier -eq "full") {
   }
   $doclingModelsRuntimeRoot = Join-Path $runtimeRoot "store\docling\models"
   New-Item -ItemType Directory -Force -Path $doclingModelsRuntimeRoot | Out-Null
-  Copy-Item -Path (Join-Path $doclingModelsSourceRoot "*") -Destination $doclingModelsRuntimeRoot -Recurse -Force
+  # Never ship the download cache, sibling models, or links outside the model root.
+  function Copy-DoclingTree([string]$Source, [string]$Target) {
+    if ((Get-Item -Force -LiteralPath $Source).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      throw "Docling model links are not permitted."
+    }
+    New-Item -ItemType Directory -Force -Path $Target | Out-Null
+    foreach ($item in Get-ChildItem -Force -LiteralPath $Source) {
+      if ($item.Name.StartsWith(".")) { continue }
+      if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Docling model links are not permitted." }
+      $dest = Join-Path $Target $item.Name
+      if ($item.PSIsContainer) { Copy-DoclingTree $item.FullName $dest }
+      else { Copy-Item -LiteralPath $item.FullName -Destination $dest }
+    }
+  }
+  if ((Get-Item -Force -LiteralPath $doclingModelsSourceRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw "Docling model root cannot be a link."
+  }
+  foreach ($requiredModel in $requiredDoclingModels) {
+    if ((Split-Path $requiredModel -Leaf) -eq "RapidOcr") {
+      # The cache may also contain obsolete backends and unneeded visualization
+      # resources. Ship only the three weights used by our offline worker.
+      $rapidFiles = @(& $venvPython -B -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from legal.document_intelligence.offline_ocr import rapid_paths; print(*rapid_paths(Path(sys.argv[2])).values(), sep=chr(10))" $RepoRoot $doclingModelsSourceRoot)
+      if ($LASTEXITCODE -ne 0 -or $rapidFiles.Count -ne 3) { throw "Pinned RapidOCR models unavailable." }
+      $rapidDest = Join-Path $doclingModelsRuntimeRoot "RapidOcr"
+      New-Item -ItemType Directory -Path $rapidDest -Force | Out-Null
+      foreach ($modelPath in $rapidFiles) { Copy-Item -LiteralPath $modelPath -Destination $rapidDest }
+      continue
+    }
+    Copy-DoclingTree $requiredModel (Join-Path $doclingModelsRuntimeRoot (Split-Path $requiredModel -Leaf))
+  }
+  & $venvPython -B -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from legal.document_intelligence.service import _bundled_docling_artifacts_available; sys.exit(0 if _bundled_docling_artifacts_available(Path(sys.argv[2])) else 1)" $RepoRoot $doclingModelsRuntimeRoot
+  if ($LASTEXITCODE -ne 0) { throw "Incomplete packaged Docling assets. Full offline tier cannot be sealed." }
 }
 
 $runtimeExe = Join-Path $runtimeRoot "MaineFamilyLawLLM.exe"
@@ -322,7 +344,7 @@ if (-not (Test-Path -LiteralPath $runtimeExe)) {
 # later MSIX step can seal an unusable payload.
 if (-not $SkipRuntimeSmoke) {
   $smokeScript = Join-Path $PSScriptRoot "test-store-runtime.ps1"
-  & powershell -NoProfile -ExecutionPolicy Bypass -File $smokeScript -RepoRoot $RepoRoot -RuntimeRoot $runtimeRoot -EvidenceRoot $evidenceRoot
+  & powershell -NoProfile -ExecutionPolicy Bypass -File $smokeScript -RepoRoot $RepoRoot -RuntimeRoot $runtimeRoot -EvidenceRoot $evidenceRoot -BuildPython $venvPython
   if ($LASTEXITCODE -ne 0) {
     throw "Frozen Store runtime smoke failed. Do not package this build; inspect $evidenceRoot."
   }

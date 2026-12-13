@@ -60,7 +60,8 @@ def create_fixture_source_corpus(tmp_path: Path) -> Path:
 
 
 def build_fixture_case(tmp_path: Path, case_name: str = "Fixture Family Matter") -> dict[str, object]:
-    bootstrap_repository(REPO_ROOT)
+    # Never rewrite the checked-in docs or launchers while building a matter.
+    bootstrap_repository(tmp_path / "fictional-project")
     source_root = create_fixture_source_corpus(tmp_path)
     output_root = tmp_path / "case_output"
     result = build_case_corpus(

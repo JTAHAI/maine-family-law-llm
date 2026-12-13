@@ -68,6 +68,7 @@ ALLOWED_TEXT_FILES = {
     "store/listing/search-terms.txt",
     "store/listing/short-description.txt",
     "store/pyinstaller/requirements-store-build.txt",
+    "store/pyinstaller/requirements-store-essential.txt",
 }
 
 VENV_DIR_NAMES = {"venv", ".venv", "ME_FM_LLM_venv", "env"}

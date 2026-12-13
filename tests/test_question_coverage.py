@@ -7,8 +7,8 @@ from maine_family_law_llm.case_corpus_builder import bootstrap_repository
 from maine_family_law_llm.question_bank import ROLE_QUESTION_MINIMUMS
 
 
-def test_builtin_question_bank_meets_minimums() -> None:
-    assets = bootstrap_repository(REPO_ROOT)
+def test_builtin_question_bank_meets_minimums(tmp_path) -> None:
+    assets = bootstrap_repository(tmp_path)
     question_bank_path = assets["question_bank_path"]
     counts = {key: 0 for key in ROLE_QUESTION_MINIMUMS}
     for line in question_bank_path.read_text(encoding="utf-8").splitlines():

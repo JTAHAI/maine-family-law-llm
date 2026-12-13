@@ -937,6 +937,8 @@ class EvidenceTimelineEventCreateRequest(BaseModel):
 
 
 class EvidenceTimelineEventPatchRequest(BaseModel):
+    action: str = "commit"
+    expected_revision: int | None = Field(default=None, ge=1)
     event_label: str | None = None
     classification: str | None = None
     date_value: str | None = None
@@ -969,11 +971,13 @@ class EvidenceClaimCreateRequest(BaseModel):
 
 
 class EvidenceClaimReviewRequest(BaseModel):
+    expected_revision: int | None = Field(default=None, ge=1)
     reviewer_status: str = "reviewed"
     reviewer_notes: str = ""
 
 
 class AttachmentCoverageCreateRequest(BaseModel):
+    selected_record_ids: list[str] | None = None
     attachment_id: str
     attachment_label: str
     coverage_state: str = "referenced"
@@ -983,6 +987,9 @@ class AttachmentCoverageCreateRequest(BaseModel):
 
 
 class AttachmentCoverageReviewRequest(BaseModel):
+    expected_revision: int | None = Field(default=None, ge=1)
+    selected_record_ids: list[str] | None = None
+    linked_source_hash: str = ""
     coverage_state: str
     linked_record_id: str = ""
     reviewer_notes: str = ""
@@ -1219,13 +1226,16 @@ class FormsSessionCreateRequest(BaseModel):
 
 
 class FormsSessionPatchRequest(BaseModel):
+    expected_revision: int | None = Field(default=None, ge=0)
     form_values: dict[str, dict[str, str]] = Field(default_factory=dict)
-    reviewer_notes: str = ""
+    reviewer_notes: str | None = Field(default=None, max_length=2000)
     selected_form_ids: list[str] = Field(default_factory=list)
     approved: StrictBool = False
 
 
 class FormsSessionActionRequest(BaseModel):
+    reviewer_notes: str | None = Field(default=None, max_length=2000)
+    expected_revision: int | None = Field(default=None, ge=0)
     form_values: dict[str, dict[str, str]] = Field(default_factory=dict)
     confirmed: StrictBool = False
 
@@ -1235,6 +1245,9 @@ class FormsHeaderSuggestionPreviewRequest(BaseModel):
 
 
 class FormsHeaderSuggestionApplyRequest(FormsHeaderSuggestionPreviewRequest):
+    reviewer_notes: str | None = Field(default=None, max_length=2000)
+    expected_revision: int | None = Field(default=None, ge=0)
+    form_values: dict[str, dict[str, str]] = Field(default_factory=dict)
     accepted_suggestion_ids: list[str] = Field(default_factory=list)
     confirmed: StrictBool = False
 
@@ -1586,6 +1599,8 @@ class WorkspaceImportRecordRequest(BaseModel):
 
 
 class WorkspaceDocxEditRequest(BaseModel):
+    source_sha256: str = ""
+    revision_id: str = ""
     operations: list[dict[str, Any]] = Field(default_factory=list)
     author: str = "Maine Family Law LLM User"
     confirmed: StrictBool = False
@@ -1603,9 +1618,10 @@ class WorkspaceReviewCommitRequest(BaseModel):
     confirmation_token: str
     confirmed: StrictBool = False
     decision: str = "approve_review"
-    reviewer_name: str
+    reviewer_name: str = ""
     reviewer_role: str = "other_reviewer"
     attested: StrictBool = False
+    privacy_attested: StrictBool = False
     notes: str = ""
     claim_annotations: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -2579,6 +2595,28 @@ if FastAPI is not None:
                 chunks.append(bytes(chunk))
         return b"".join(chunks)
 
+    # This grant is local working-copy access, never a filing reviewer credential.
+    # Only a served workbench gets the process-bound grant. A fixed local role
+    # cannot be elevated by a request header. Reopening the app rotates it.
+    _desktop_grant = secrets.token_hex(32)
+    _working_scope: ContextVar[Path | None] = ContextVar("working_scope", default=None)
+    _working_paths = re.compile(
+        r"^/api/(?:timeline|forms/session|evidence/(?:claims|attachment-coverage|export|review-history)"
+        r"|evidence-packets|matters/[^/]+/(?:review-snapshot|command-center|evidence-packets?))(?:/|$)"
+    )
+
+    def _bound_working_root() -> Path:
+        root = _working_scope.get()
+        if root is None or root != active_case_root():
+            raise HTTPException(409, "review_active_matter_mismatch")
+        return root
+
+    def _working_actor() -> str:
+        identity = _record_capability_identity.get()
+        return "local-reviewer-" + hashlib.sha256(
+            (_desktop_grant + identity["client_session_id"]).encode()
+        ).hexdigest()[:12]
+
     def _record_capability_request_identity(request: Request) -> dict[str, str]:
         """Return the non-secret local session boundary for opaque record tokens.
 
@@ -2684,7 +2722,6 @@ if FastAPI is not None:
         # still hardened by `ask`.
         streaming_answer_request = request.url.path == "/ask/stream"
         if request.method.upper() not in {"GET", "HEAD", "OPTIONS"} and not streaming_answer_request:
-            original_receive = request._receive  # type: ignore[attr-defined]
             try:
                 body = await _read_limited_request_body(request, max_bytes=DEFAULT_MAX_BODY_BYTES)
             except ClientDisconnect:
@@ -2707,21 +2744,27 @@ if FastAPI is not None:
                     },
                     headers={"X-Request-ID": request_id, "Cache-Control": "no-store"},
                 )
+            # Starlette's BaseHTTPMiddleware delivers this cached body once.
+            # A second replay on _receive breaks disconnect-aware workers.
             request._body = body  # type: ignore[attr-defined]
-            delivered = False
-
-            async def _receive():  # type: ignore[no-untyped-def]
-                nonlocal delivered
-                if delivered:
-                    # The request body was already replayed to FastAPI.  Delegate
-                    # later calls to the original ASGI receive channel so a
-                    # StreamingResponse can wait for a real disconnect instead
-                    # of receiving an invalid second http.request message.
-                    return await original_receive()
-                delivered = True
-                return {"type": "http.request", "body": body, "more_body": False}
-
-            request._receive = _receive  # type: ignore[attr-defined]
+        scope = None
+        if _working_paths.match(request.url.path):
+            try:
+                identity = _require_local_dashboard_identity(request)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=403, headers={"Cache-Control": "no-store"})
+            grant = request.cookies.get("mfll_workspace", "")
+            if (not secrets.compare_digest(grant.encode(), _desktop_grant.encode())
+                    or identity["role"] != "reviewer" or identity["tenant_id"] != "local-desktop"):
+                return JSONResponse({"detail": "local_workbench_session_required"}, status_code=403,
+                                    headers={"Cache-Control": "no-store"})
+            scope = active_case_root()
+            requested = request.headers.get("X-MFLL-Matter-Id", "")
+            route = re.match(r"^/api/matters/([^/]+)/", request.url.path)
+            if scope is None or _case_id(scope) != requested or (route and route[1] != requested):
+                return JSONResponse({"detail": "working_matter_not_found"}, status_code=404,
+                                    headers={"Cache-Control": "no-store"})
+        scope_token = _working_scope.set(scope)
         identity_context = _record_capability_identity.set(
             _record_capability_request_identity(request)
         )
@@ -2729,6 +2772,9 @@ if FastAPI is not None:
             response = await call_next(request)
         finally:
             _record_capability_identity.reset(identity_context)
+            _working_scope.reset(scope_token)
+        if request.url.path in {"/", "/workbench", "/public"} and request.method == "GET" and response.status_code == 200:
+            response.set_cookie("mfll_workspace", _desktop_grant, httponly=True, samesite="strict", path="/api")
         record_preview = request.url.path.startswith("/api/records/open/")
         if not response.headers.get("Content-Security-Policy"):
             frame_ancestors = "'self'" if record_preview else "'none'"
@@ -4714,9 +4760,12 @@ if FastAPI is not None:
     def local_agent_worker_start(
         payload: LocalAgentWorkerControlRequest, request: Request
     ) -> dict[str, Any]:
+        from app.api.security import require_local_operator
+
         scope, root = _local_agent_scope(payload, request)
         if scope["role"] != "admin" or payload.user_confirmed is not True:
             raise HTTPException(status_code=403, detail="fast_interchange_local_admin_confirmation_required")
+        require_local_operator(request, role=scope["role"], tenant_id=scope["tenant_id"], lane="model")
         audit_store = _local_agent_audit_store(root)
         binding_sha256 = local_agent_digest(
             {"model_id": payload.model_id, "capability": payload.capability}
@@ -4754,9 +4803,12 @@ if FastAPI is not None:
     def local_agent_worker_stop(
         payload: LocalAgentWorkerControlRequest, request: Request
     ) -> dict[str, Any]:
+        from app.api.security import require_local_operator
+
         scope, root = _local_agent_scope(payload, request)
         if scope["role"] != "admin" or payload.user_confirmed is not True:
             raise HTTPException(status_code=403, detail="fast_interchange_local_admin_confirmation_required")
+        require_local_operator(request, role=scope["role"], tenant_id=scope["tenant_id"], lane="model")
         audit = _local_agent_audit_store(root).record(
             "worker_stopped",
             scope=scope,
@@ -4890,7 +4942,10 @@ if FastAPI is not None:
 
     @app.get("/api/authority/status")
     def local_authority_status() -> dict[str, Any]:
-        return AuthorityLibraryService().status()
+        try:
+            return AuthorityLibraryService().status()
+        except (ValueError, OSError):
+            return _authority_unavailable(active=False)
 
     @app.get("/api/authority/gaps")
     def local_authority_gaps(issue: str = "") -> dict[str, Any]:
@@ -5024,7 +5079,14 @@ if FastAPI is not None:
 
     @app.get("/api/authority/builds")
     def local_authority_builds(limit: int = 20) -> dict[str, Any]:
-        return AuthorityLibraryService().list_builds(limit=limit)
+        try:
+            return AuthorityLibraryService().list_builds(limit=limit)
+        except (ValueError, OSError):
+            return _authority_unavailable(builds=[])
+
+    def _authority_unavailable(**empty) -> dict[str, Any]:
+        return {"status": "blocked", "blockers": ["authority_store_unavailable_or_unverified"],
+                "review_required": True, **empty}
 
     @app.get("/api/authority/sources")
     def local_authority_sources(
@@ -5035,28 +5097,38 @@ if FastAPI is not None:
         limit: int = 100,
         offset: int = 0,
     ) -> dict[str, Any]:
-        return AuthorityLibraryService().list_sources(
-            query=query,
-            source_class=source_class,
-            freshness=freshness,
-            issue_tag=issue_tag,
-            limit=limit,
-            offset=offset,
-        )
+        try:
+            return AuthorityLibraryService().list_sources(
+                query=query, source_class=source_class, freshness=freshness,
+                issue_tag=issue_tag, limit=limit, offset=offset,
+            )
+        except (ValueError, OSError):
+            return _authority_unavailable(sources=[], total=0)
+
+    from app.api.security import checked_authority_source as _checked_authority_source
 
     @app.get("/api/authority/sources/{source_id}")
-    def local_authority_source(source_id: str) -> dict[str, Any]:
-        return AuthorityLibraryService().get_source(source_id)
+    def local_authority_source(source_id: str, build_id: str | None = None) -> dict[str, Any]:
+        try:
+            payload = AuthorityLibraryService().get_source(source_id)
+        except (ValueError, OSError, RuntimeError):
+            payload = _authority_unavailable()
+        return _checked_authority_source(payload, build_id)
 
     @app.get("/api/authority/sources/{source_id}/span")
     def local_authority_source_span(
         source_id: str,
         start_offset: int | None = None,
         end_offset: int | None = None,
+        build_id: str | None = None,
     ) -> dict[str, Any]:
-        return AuthorityLibraryService().get_source_span(
-            source_id, start_offset=start_offset, end_offset=end_offset
-        )
+        try:
+            payload = AuthorityLibraryService().get_source_span(
+                source_id, start_offset=start_offset, end_offset=end_offset
+            )
+        except (ValueError, OSError, RuntimeError):
+            payload = _authority_unavailable()
+        return _checked_authority_source(payload, build_id)
 
     @app.get("/api/authority/update-report/{build_id}")
     def local_authority_update_report(build_id: str) -> dict[str, Any]:
@@ -5066,6 +5138,7 @@ if FastAPI is not None:
         dry_run: StrictBool = False
         fixture_mode: StrictBool = False
         allow_live: StrictBool = False
+        network_acknowledged: StrictBool = False
         force_refresh: StrictBool = False
         source_classes: list[str] = Field(default_factory=list)
         max_targets: int | None = None
@@ -5075,7 +5148,13 @@ if FastAPI is not None:
         acknowledged: StrictBool = False
 
     @app.post("/api/authority/update")
-    def local_authority_update(payload: AuthorityUpdateRequest) -> dict[str, Any]:
+    def local_authority_update(payload: AuthorityUpdateRequest, request: Request) -> dict[str, Any]:
+        from app.api.security import require_authority_operator
+
+        if payload.allow_live and not payload.dry_run and not payload.network_acknowledged:
+            return {"status": "blocked", "blockers": ["network_acknowledgement_required"],
+                    "review_required": True, "network_used": False}
+        require_authority_operator(request)
         return AuthorityLibraryService().update(
             dry_run=bool(payload.dry_run),
             source_classes=payload.source_classes,
@@ -5086,7 +5165,10 @@ if FastAPI is not None:
         )
 
     @app.post("/api/authority/update/cancel")
-    def local_authority_update_cancel(payload: dict | None = None) -> dict[str, Any]:
+    def local_authority_update_cancel(request: Request, payload: dict | None = None) -> dict[str, Any]:
+        from app.api.security import require_authority_operator
+
+        require_authority_operator(request)
         job_id = str((payload or {}).get("job_id") or "").strip() or None
         return AuthorityLibraryService().cancel_update(job_id)
 
@@ -5095,15 +5177,21 @@ if FastAPI is not None:
         return AuthorityLibraryService().compare_builds(build_id)
 
     @app.post("/api/authority/activate")
-    def local_authority_activate(payload: AuthorityBuildActivationRequest) -> dict[str, Any]:
+    def local_authority_activate(payload: AuthorityBuildActivationRequest, request: Request) -> dict[str, Any]:
+        from app.api.security import require_authority_operator
+
         if not payload.acknowledged:
             return {"status": "blocked", "build_id": payload.build_id, "blockers": ["authority_activation_acknowledgement_required"], "review_required": True}
+        require_authority_operator(request)
         return AuthorityLibraryService().activate_build(payload.build_id, operation="activate")
 
     @app.post("/api/authority/rollback")
-    def local_authority_rollback(payload: AuthorityBuildActivationRequest) -> dict[str, Any]:
+    def local_authority_rollback(payload: AuthorityBuildActivationRequest, request: Request) -> dict[str, Any]:
+        from app.api.security import require_authority_operator
+
         if not payload.acknowledged:
             return {"status": "blocked", "build_id": payload.build_id, "blockers": ["authority_rollback_acknowledgement_required"], "review_required": True}
+        require_authority_operator(request)
         return AuthorityLibraryService().activate_build(payload.build_id, operation="rollback")
 
     @app.post("/api/authority/citations/resolve")
@@ -5532,6 +5620,7 @@ if FastAPI is not None:
             "status": "ok",
             "case_label": describe_case_root(case_root)["label"],
             "records": len(records),
+            "exact_duplicate_records": sum(bool(row.get("duplicate_of")) and not row.get("parent_evidence_id") for row in records),
             "parser_statuses": parser_statuses,
             "source_types": source_types,
             "ocr_candidates": ocr_candidates,
@@ -7980,23 +8069,34 @@ if FastAPI is not None:
         }
 
     @app.post("/api/records/{record_id}/privacy-scan")
-    def record_document_privacy_scan(
-        record_id: str, payload: DocumentIntelligencePrivacyScanRequest
+    async def record_document_privacy_scan(
+        record_id: str, payload: DocumentIntelligencePrivacyScanRequest, request: Request
     ) -> dict[str, Any]:
+        import asyncio
+
         if payload.approved is not True:
             raise HTTPException(status_code=409, detail="document_intelligence_consent_required")
         case_root, _rows, row = _resolve_record_rows(record_id)
         resolved = _record_capability_for_row(case_root, row)
+        cancel = threading.Event()
+        task = asyncio.create_task(asyncio.to_thread(
+            analyze_document, case_root=case_root,
+            source_path=Path(resolved["path"]), source_hash=str(resolved["source_hash"]),
+            run_docling=False, run_presidio=bool(payload.run_presidio), cancel=cancel,
+        ))
         try:
-            analysis = analyze_document(
-                case_root=case_root,
-                source_path=Path(resolved["path"]),
-                source_hash=str(resolved["source_hash"]),
-                run_docling=False,
-                run_presidio=bool(payload.run_presidio),
-            )
+            while not task.done():
+                await asyncio.wait({task}, timeout=0.2)
+                if await request.is_disconnected() or active_case_root() != case_root:
+                    cancel.set()
+                    break
+            analysis = await task
+            if cancel.is_set() or active_case_root() != case_root:
+                raise HTTPException(status_code=409, detail="privacy_scan_cancelled")
         except DocumentIntelligenceError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.code) from None
+        finally:
+            cancel.set()
         return {
             "schema_version": "record_privacy_scan_response_v1",
             "record_id": str(row.get("evidence_id") or ""),
@@ -8311,35 +8411,13 @@ if FastAPI is not None:
             detail={"code": exc.code, "message": exc.message},
         ) from None
 
-    def _document_workspace_filing_gate_headers(
-        case_root: Path, document_id: str
-    ) -> dict[str, str]:
-        try:
-            packet = ReviewedFilingPacketStore(case_root).active(document_id=document_id)
-        except (DocumentWorkspaceError, ReviewedFilingPacketError):
-            return {
-                "X-MFLL-Filing-Gate-Status": "review_required",
-                "X-MFLL-Filing-Gate-Blockers": "review_packet_missing",
-            }
-        filing_gate = (packet.get("packet") or {}).get("filing_gate") or {}
-        blockers = [str(item) for item in (filing_gate.get("blockers") or []) if str(item)]
-        gate_report = (
-            filing_gate.get("gate_report") or filing_gate.get("immutable_gate_report") or {}
-        )
-        headers = {
-            "X-MFLL-Filing-Gate-Status": str(
-                filing_gate.get("export_status") or filing_gate.get("status") or "review_required"
-            ),
-            "X-MFLL-Filing-Gate-Blockers": ",".join(blockers) if blockers else "none",
+    def _document_workspace_filing_gate_headers(case_root: Path, document_id: str) -> dict[str, str]:
+        # Working copies can include unreviewed tracked operations or a
+        # provenance footer. Only the exact filing-copy route can grant export.
+        return {
+            "X-MFLL-Filing-Gate-Status": "review_required",
+            "X-MFLL-Filing-Gate-Blockers": "working_copy_not_filing_export",
         }
-        report_hash = str(
-            gate_report.get("immutable_report_hash")
-            or filing_gate.get("immutable_report_hash")
-            or ""
-        )
-        if report_hash:
-            headers["X-MFLL-Filing-Gate-Hash"] = report_hash
-        return headers
 
     def _raise_review_error(exc: ReviewLedgerError) -> None:
         raise HTTPException(
@@ -8726,7 +8804,7 @@ if FastAPI is not None:
         raise HTTPException(status_code=exc.status_code, detail=exc.code) from None
 
     def _matter_command_center_store() -> MatterCommandCenterStore:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise MatterCommandCenterError(
                 "active_matter_unavailable", "The active matter is unavailable.", status_code=409
@@ -8734,7 +8812,7 @@ if FastAPI is not None:
         return MatterCommandCenterStore(case_root)
 
     def _matter_command_center_records() -> list[dict[str, Any]]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             return []
         return load_case_search_records(case_root)
@@ -8962,35 +9040,24 @@ if FastAPI is not None:
             _raise_matter_command_center_error(exc)
 
     @app.get("/api/matters/{matter_id}/command-center/records/{record_id}/source")
-    def matter_command_center_record_source(matter_id: str, record_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
-        row = next(
-            (
-                item
-                for item in _matter_command_center_records()
-                if str(item.get("evidence_id") or "") == str(record_id or "")
-            ),
-            None,
-        )
-        if row is None:
-            raise HTTPException(status_code=404, detail="command_center_record_not_found_in_active_matter")
-        source_hash = str(row.get("source_hash") or row.get("sha256") or "").lower()
-        if len(source_hash) != 64:
-            raise HTTPException(status_code=409, detail="command_center_record_source_hash_unavailable")
-        locator = str(row.get("source_locator") or row.get("title") or record_id)
-        return {
-            "status": "pass",
-            "matter_id": str(matter_id or "")[:240],
-            "source": {
-                "record_id": str(record_id or "")[:256],
-                "source_hash": source_hash,
-                "page_number": max(0, int(row.get("page_number") or 0)),
-                "source_token": _record_open_token(case_root, str(record_id), locator),
-            },
-            "review_required": True,
-        }
+    def matter_command_center_record_source(matter_id: str, record_id: str, snapshot_id: str = "") -> dict[str, Any]:
+        root = _bound_working_root()
+        try:
+            source = MatterCommandCenterStore(root).source(
+                matter_id, record_id, load_case_search_records(root), snapshot_id=snapshot_id
+            )
+            locator = source.pop("source_locator", "") or record_id
+            source["source_token"] = _record_open_token(root, record_id, locator)
+            return {"status": "pass", "matter_id": matter_id, "source": source, "review_required": True}
+        except MatterCommandCenterError as exc:
+            _raise_matter_command_center_error(exc)
+
+    @app.get("/api/matters/{matter_id}/review-snapshot/{snapshot_id}")
+    def matter_inspect_snapshot(matter_id: str, snapshot_id: str) -> dict[str, Any]:
+        try:
+            return _matter_command_center_store().inspect_snapshot(matter_id, snapshot_id, _matter_command_center_records())
+        except MatterCommandCenterError as exc:
+            _raise_matter_command_center_error(exc)
 
     @app.post("/api/matters/{matter_id}/review-snapshot")
     def matter_review_snapshot(
@@ -9039,28 +9106,28 @@ if FastAPI is not None:
                     "blockers": ["matter_evidence_packet_unavailable"],
                     "review_required": True,
                 }
-            return store.packet(packet_id)
+            return store.packet(packet_id, matter_id=matter_id, records=_matter_command_center_records())
         except MatterCommandCenterError as exc:
             _raise_matter_command_center_error(exc)
 
     @app.get("/api/matters/{matter_id}/evidence-packets")
     def matter_evidence_packets(matter_id: str) -> dict[str, Any]:
         try:
-            return _matter_command_center_store().list_packets(matter_id)
+            return _matter_command_center_store().list_packets(matter_id, records=_matter_command_center_records())
         except MatterCommandCenterError as exc:
             _raise_matter_command_center_error(exc)
 
     @app.get("/api/evidence-packets/{packet_id}")
     def matter_evidence_packet_get_by_id(packet_id: str) -> dict[str, Any]:
         try:
-            return _matter_command_center_store().packet(packet_id)
+            return _matter_command_center_store().packet(packet_id, matter_id=_case_id(_bound_working_root()), records=_matter_command_center_records())
         except MatterCommandCenterError as exc:
             _raise_matter_command_center_error(exc)
 
     @app.get("/api/evidence-packets/{packet_id}/receipt")
     def matter_evidence_packet_receipt(packet_id: str) -> dict[str, Any]:
         try:
-            return _matter_command_center_store().receipt(packet_id)
+            return _matter_command_center_store().receipt(packet_id, matter_id=_case_id(_bound_working_root()))
         except MatterCommandCenterError as exc:
             _raise_matter_command_center_error(exc)
 
@@ -9071,8 +9138,8 @@ if FastAPI is not None:
         try:
             return _matter_command_center_store().review_packet(
                 packet_id,
-                reviewer_name=payload.reviewer_name,
-                reviewer_role=payload.reviewer_role,
+                matter_id=_case_id(_bound_working_root()), records=_matter_command_center_records(),
+                reviewer_name=_working_actor(), reviewer_role="reviewer",
                 review_status=payload.review_status,
                 note=payload.note,
                 approved=payload.approved,
@@ -9087,9 +9154,26 @@ if FastAPI is not None:
         try:
             left_packet_id = payload.left_packet_id or packet_id
             right_packet_id = payload.right_packet_id
-            return _matter_command_center_store().compare_packets(left_packet_id, right_packet_id)
+            return _matter_command_center_store().compare_packets(left_packet_id, right_packet_id, matter_id=_case_id(_bound_working_root()))
         except MatterCommandCenterError as exc:
             _raise_matter_command_center_error(exc)
+
+    @app.get("/api/evidence-packets/{packet_id}/download")
+    def matter_download_packet(packet_id: str, format: str = "json") -> Response:
+        media = {"json": "application/json", "md": "text/markdown", "html": "text/html"}
+        if format not in media:
+            raise HTTPException(422, "unsupported_packet_format")
+        root = _bound_working_root()
+        try:
+            data = MatterCommandCenterStore(root).export_packet(
+                packet_id, matter_id=_case_id(root), records=load_case_search_records(root), format=format
+            )
+        except MatterCommandCenterError as exc:
+            _raise_matter_command_center_error(exc)
+        return Response(data, media_type=media[format], headers={
+            "Content-Disposition": f'attachment; filename="review-required-packet.{format}"',
+            "Content-Security-Policy": "default-src 'none'; sandbox", "Cache-Control": "no-store",
+        })
 
     def _raise_evidence_review_error(exc: Exception) -> None:
         detail = str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else (str(exc) or exc.__class__.__name__)
@@ -9097,7 +9181,7 @@ if FastAPI is not None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable") from None
         if detail in {"event_not_found", "claim_not_found", "ledger_event_not_found"}:
             raise HTTPException(status_code=404, detail=detail) from None
-        if detail == "operative_order_language_required":
+        if detail == "operative_order_language_required" or detail.endswith(("_revision_conflict", "_source_changed")):
             raise HTTPException(status_code=409, detail=detail) from None
         if detail.startswith("unsupported_export"):
             raise HTTPException(status_code=400, detail=detail) from None
@@ -9122,7 +9206,7 @@ if FastAPI is not None:
 
     @app.post("/api/timeline/build")
     def timeline_build(payload: EvidenceTimelineBuildRequest) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
@@ -9141,19 +9225,19 @@ if FastAPI is not None:
 
     @app.get("/api/timeline")
     def timeline_get(limit: int = 200, offset: int = 0) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
-        return _review_store(case_root).get_timeline(limit=limit, offset=offset)
+        return _review_store(case_root).get_timeline(limit=limit, offset=offset, records=_review_records(case_root))
 
     @app.post("/api/timeline/events")
     def timeline_event_create(payload: EvidenceTimelineEventCreateRequest) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
             return _review_store(case_root).create_event(
-                payload.model_dump(), records=_review_records(case_root)
+                {**payload.model_dump(exclude_none=True), "reviewer_name": _working_actor()}, records=_review_records(case_root)
             )
         except Exception as exc:
             _raise_evidence_review_error(exc)
@@ -9162,34 +9246,34 @@ if FastAPI is not None:
     def timeline_event_patch(
         event_id: str, payload: EvidenceTimelineEventPatchRequest
     ) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
             data = {key: value for key, value in payload.model_dump().items() if value is not None}
             return _review_store(case_root).patch_event(
-                event_id, data, records=_review_records(case_root)
+                event_id, {**data, "reviewer_name": _working_actor()}, records=_review_records(case_root)
             )
         except Exception as exc:
             _raise_evidence_review_error(exc)
 
     @app.get("/api/timeline/events/{event_id}/history")
     def timeline_event_history(event_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
-            return _review_store(case_root).get_event_history(event_id)
+            return _review_store(case_root).get_event_history(event_id, records=_review_records(case_root))
         except Exception as exc:
             _raise_evidence_review_error(exc)
 
     @app.get("/api/timeline/events/{event_id}/source")
     def timeline_event_source(event_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
-            event = _review_store(case_root).get_event_history(event_id).get("event") or {}
+            event = _review_store(case_root).get_event_history(event_id, records=_review_records(case_root)).get("event") or {}
             source_record_id = str(event.get("source_record_id") or "")
             source_hash = str(event.get("source_hash") or "").lower()
             if not source_record_id or not source_hash:
@@ -9206,6 +9290,8 @@ if FastAPI is not None:
                 raise ValueError("event_source_record_not_found_in_active_matter")
             if str(row.get("source_hash") or "").lower() != source_hash:
                 raise ValueError("event_source_hash_mismatch")
+            if event.get("stale"):
+                raise ValueError("event_source_changed")
             locator = str(row.get("source_locator") or row.get("title") or source_record_id)
             return {
                 "status": "pass",
@@ -9213,6 +9299,7 @@ if FastAPI is not None:
                 "source": {
                     "record_id": source_record_id,
                     "source_hash": source_hash,
+                    "exact_source_span": event.get("exact_source_span", ""),
                     "source_block": event.get("source_block") or {},
                     "source_token": _record_open_token(case_root, source_record_id, locator),
                 },
@@ -9221,14 +9308,19 @@ if FastAPI is not None:
         except Exception as exc:
             _raise_evidence_review_error(exc)
 
+    @app.get("/api/evidence/claims")
+    def evidence_claim_list() -> dict[str, Any]:
+        root = _bound_working_root()
+        return _review_store(root).list_claims(records=_review_records(root))
+
     @app.post("/api/evidence/claims")
     def evidence_claim_create(payload: EvidenceClaimCreateRequest) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
             return _review_store(case_root).create_claim(
-                payload.model_dump(),
+                {**payload.model_dump(), "reviewer_name": _working_actor()},
                 records=_review_records(case_root, payload.selected_record_ids),
             )
         except Exception as exc:
@@ -9236,21 +9328,24 @@ if FastAPI is not None:
 
     @app.post("/api/evidence/claims/{claim_id}/review")
     def evidence_claim_review(claim_id: str, payload: EvidenceClaimReviewRequest) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
-            return _review_store(case_root).review_claim(claim_id, payload.model_dump())
+            return _review_store(case_root).review_claim(
+                claim_id, {**payload.model_dump(exclude_none=True), "reviewer_name": _working_actor()},
+                records=_review_records(case_root),
+            )
         except Exception as exc:
             _raise_evidence_review_error(exc)
 
     @app.get("/api/evidence/claims/{claim_id}")
     def evidence_claim_get(claim_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
-            return _review_store(case_root).get_claim(claim_id)
+            return _review_store(case_root).get_claim(claim_id, records=_review_records(case_root))
         except Exception as exc:
             _raise_evidence_review_error(exc)
 
@@ -9258,12 +9353,12 @@ if FastAPI is not None:
     def evidence_claim_card_source(
         claim_id: str, card_kind: str, card_index: int
     ) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
             card = _review_store(case_root).get_claim_source_card(
-                claim_id, card_kind, card_index
+                claim_id, card_kind, card_index, records=_review_records(case_root)
             )
             record_id = str(card["record_id"])
             source_hash = str(card["source_hash"]).lower()
@@ -9279,6 +9374,8 @@ if FastAPI is not None:
                 raise ValueError("claim_source_record_not_found_in_active_matter")
             if str(row.get("source_hash") or "").lower() != source_hash:
                 raise ValueError("claim_source_hash_mismatch")
+            if card["card"].get("stale"):
+                raise ValueError("claim_source_changed")
             locator = str(row.get("source_locator") or row.get("title") or record_id)
             return {
                 **card,
@@ -9297,33 +9394,35 @@ if FastAPI is not None:
     def evidence_attachment_coverage_create(
         payload: AttachmentCoverageCreateRequest,
     ) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
             return _review_store(case_root).create_attachment_coverage(
-                payload.model_dump(), records=_review_records(case_root)
+                {**payload.model_dump(exclude_none=True), "reviewer_name": _working_actor()}, records=_review_records(case_root)
             )
         except Exception as exc:
             _raise_evidence_review_error(exc)
 
     @app.get("/api/evidence/attachment-coverage")
-    def evidence_attachment_coverage_list() -> dict[str, Any]:
-        case_root = active_case_root()
+    def evidence_attachment_coverage_list(selected_record_ids: str = "") -> dict[str, Any]:
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
-            return _review_store(case_root).attachment_coverage()
+            return _review_store(case_root).attachment_coverage(
+                records=_review_records(case_root), selected_record_ids=_normalized_ids(selected_record_ids.split(",")) or None
+            )
         except Exception as exc:
             _raise_evidence_review_error(exc)
 
     @app.get("/api/evidence/attachment-coverage/{attachment_id}")
     def evidence_attachment_coverage_get(attachment_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
-            return _review_store(case_root).attachment_coverage(attachment_id)
+            return _review_store(case_root).attachment_coverage(attachment_id, records=_review_records(case_root))
         except Exception as exc:
             _raise_evidence_review_error(exc)
 
@@ -9331,30 +9430,32 @@ if FastAPI is not None:
     def evidence_attachment_coverage_review(
         attachment_id: str, payload: AttachmentCoverageReviewRequest
     ) -> dict[str, Any]:
-        case_root = active_case_root()
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
             return _review_store(case_root).review_attachment_coverage(
-                attachment_id, payload.model_dump(), records=_review_records(case_root)
+                attachment_id, {**payload.model_dump(exclude_none=True), "reviewer_name": _working_actor()}, records=_review_records(case_root)
             )
         except Exception as exc:
             _raise_evidence_review_error(exc)
 
     @app.get("/api/evidence/attachment-coverage/{attachment_id}/source")
-    def evidence_attachment_coverage_source(attachment_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
+    def evidence_attachment_coverage_source(attachment_id: str, linked: bool = False) -> dict[str, Any]:
+        case_root = _bound_working_root()
         if case_root is None:
             raise HTTPException(status_code=404, detail="active_matter_unavailable")
         try:
-            item = _review_store(case_root).attachment_coverage(attachment_id).get("attachment") or {}
-            record_id = str(item.get("source_record_id") or "")
-            source_hash = str(item.get("source_hash") or "").lower()
+            item = _review_store(case_root).attachment_coverage(attachment_id, records=_review_records(case_root)).get("attachment") or {}
+            record_id = str(item.get("linked_record_id" if linked else "source_record_id") or "")
+            source_hash = str(item.get("linked_source_hash" if linked else "source_hash") or "").lower()
             row = next((entry for entry in _review_records(case_root) if str(entry.get("evidence_id") or "") == record_id), None)
             if row is None:
                 raise ValueError("attachment_source_record_not_found_in_active_matter")
             if not source_hash or str(row.get("source_hash") or "").lower() != source_hash:
                 raise ValueError("attachment_source_hash_mismatch")
+            if item.get("stale"):
+                raise ValueError("attachment_source_changed")
             locator = str(row.get("source_locator") or row.get("title") or record_id)
             return {
                 "status": "pass",
@@ -9362,7 +9463,8 @@ if FastAPI is not None:
                 "source": {
                     "record_id": record_id,
                     "source_hash": source_hash,
-                    "source_block": item.get("source_block") or {},
+                    "exact_source_span": (row.get("text_content") or row.get("text") or "") if linked else item.get("exact_source_span", ""),
+                    "source_block": item.get("linked_source_block" if linked else "source_block") or {},
                     "source_token": _record_open_token(case_root, record_id, locator),
                 },
                 "review_required": True,
@@ -9905,17 +10007,29 @@ if FastAPI is not None:
 
     @app.post("/api/evidence/export")
     def evidence_export(payload: EvidenceExportRequest) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         try:
-            return _review_store(case_root).export_work_product(
+            result = _review_store(case_root).export_work_product(
                 export_kind=payload.export_kind,
                 format_name=payload.format,
                 selected_record_ids=payload.selected_record_ids,
+                records=_review_records(case_root),
             )
+            result["download_url"] = f"/api/evidence/export/{result['artifact']['export_id']}/download"
+            return result
         except Exception as exc:
             _raise_evidence_review_error(exc)
+
+    @app.get("/api/evidence/export/{export_id}/download")
+    def evidence_export_download(export_id: str) -> Response:
+        root = _bound_working_root()
+        try:
+            data, media, name = _review_store(root).read_export(export_id, records=_review_records(root))
+        except KeyError:
+            raise HTTPException(404, "evidence_export_not_found") from None
+        except (OSError, ValueError):
+            raise HTTPException(409, "evidence_export_changed_or_stale") from None
+        return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
     def _raise_retrieval_workbench_error(exc: RetrievalWorkbenchError) -> None:
         raise HTTPException(status_code=exc.status_code, detail=exc.code) from None
@@ -11459,13 +11573,39 @@ if FastAPI is not None:
             "review_required": True,
         }
 
+    @app.get("/api/forms/session")
+    def forms_session_list(document_id: str) -> dict[str, Any]:
+        case_root = _bound_working_root()
+        try:
+            return {"sessions": _guided_form_session_store(case_root).summaries(document_id),
+                    "review_required": True, "filing_ready": False}
+        except IntakeWorkbenchError as exc:
+            raise HTTPException(exc.status_code, exc.code) from None
+
+    def _merge_session_fields(session, payload):
+        if payload.expected_revision is not None and payload.expected_revision != session.get("revision", 0):
+            raise HTTPException(409, "forms_session_revision_conflict")
+        values = session.setdefault("form_values", {})
+        for form_id, fields in payload.form_values.items():
+            if form_id not in session["selected_form_ids"]:
+                raise HTTPException(409, "unknown_form_values")
+            row = values.setdefault(form_id, {})
+            for key, value in fields.items():
+                if not re.fullmatch(r"[a-z0-9][a-z0-9_]{0,79}", key) or len(value) > 5000 or "\x00" in value:
+                    raise HTTPException(422, "invalid_form_field")
+                row[key] = value
+            if len(row) > 500:
+                raise HTTPException(422, "too_many_form_fields")
+
     @app.post("/api/forms/session")
     def forms_session_create(payload: FormsSessionCreateRequest) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         forms, authority = _active_authority_forms()
+        if not forms or authority.get("status") != "pass":
+            raise HTTPException(409, "active_authority_form_catalog_unavailable_or_unverified")
         store = MaineFindingsFormsStore(case_root)
+        if not _normalized_ids(payload.selected_form_ids):
+            raise HTTPException(409, "required_form_selection_not_confirmed")
         try:
             build = store.build_review(
                 payload.document_id,
@@ -11480,11 +11620,14 @@ if FastAPI is not None:
         session_id = uuid.uuid4().hex[:24]
         session = {
             "schema_version": "maine_forms_session_v1",
+            "authority_build_id": authority.get("build_id"),
+            "forms": build.packet["form_plan"]["selected_forms"],
+            "document_revision": build.packet["revision_id"],
             "session_id": session_id,
             "build_id": build.build_id,
             "document_id": payload.document_id,
             "proceeding_type": payload.proceeding_type,
-            "selected_form_ids": _normalized_ids(payload.selected_form_ids),
+            "selected_form_ids": build.packet["form_plan"]["selected_form_ids"],
             "form_values": {},
             "reviewer_notes": "",
             "generated_at": _utc_now(),
@@ -11499,6 +11642,8 @@ if FastAPI is not None:
         return {
             "status": build.status,
             "session_id": session_id,
+            "session": session,
+            "filing_ready": False,
             "build_id": build.build_id,
             "document_id": payload.document_id,
             "proceeding_type": payload.proceeding_type,
@@ -11511,23 +11656,21 @@ if FastAPI is not None:
 
     @app.get("/api/forms/session/{session_id}")
     def forms_session_get(session_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         return {"status": "pass", "session": session, "review_required": True, "filing_ready": False}
 
     @app.patch("/api/forms/session/{session_id}")
     def forms_session_patch(session_id: str, payload: FormsSessionPatchRequest) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
-        session["selected_form_ids"] = _normalized_ids(payload.selected_form_ids) or list(
-            session.get("selected_form_ids") or []
-        )
-        session["form_values"] = dict(payload.form_values or {})
-        session["reviewer_notes"] = _safe_snippet(payload.reviewer_notes, limit=2000)
+        if not payload.approved:
+            raise HTTPException(409, "explicit_confirmation_required")
+        if payload.selected_form_ids and set(payload.selected_form_ids) != set(session["selected_form_ids"]):
+            raise HTTPException(409, "forms_session_selection_changed")
+        _merge_session_fields(session, payload)
+        if payload.reviewer_notes is not None:
+            session["reviewer_notes"] = payload.reviewer_notes
         session["updated_at"] = _utc_now()
         session["review_required"] = True
         try:
@@ -11540,9 +11683,7 @@ if FastAPI is not None:
     def forms_session_header_suggestions_preview(
         session_id: str, payload: FormsHeaderSuggestionPreviewRequest
     ) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         report, _fields_by_form = _session_header_suggestions(
             case_root, session, payload.selected_record_ids
@@ -11553,12 +11694,13 @@ if FastAPI is not None:
     def forms_session_header_suggestions_apply(
         session_id: str, payload: FormsHeaderSuggestionApplyRequest
     ) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         if payload.confirmed is not True:
             raise HTTPException(status_code=409, detail="explicit_confirmation_required")
         session = _session_payload(case_root, session_id)
+        _merge_session_fields(session, payload)
+        if payload.reviewer_notes is not None:
+            session["reviewer_notes"] = payload.reviewer_notes
         report, fields_by_form = _session_header_suggestions(
             case_root, session, payload.selected_record_ids
         )
@@ -11635,9 +11777,7 @@ if FastAPI is not None:
 
     @app.get("/api/forms/session/{session_id}/header-suggestions/{suggestion_id}/source")
     def forms_session_header_suggestion_source(session_id: str, suggestion_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         receipt = next(
             (
@@ -11661,78 +11801,81 @@ if FastAPI is not None:
             "filing_ready": False,
         }
 
-    @app.post("/api/forms/session/{session_id}/validate")
-    def forms_session_validate(
-        session_id: str, payload: FormsSessionActionRequest
-    ) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
-        session = _session_payload(case_root, session_id)
-        if payload.confirmed is not True:
-            raise HTTPException(status_code=409, detail="explicit_confirmation_required")
-        merged_values = dict(session.get("form_values") or {})
-        for form_id, fields in (payload.form_values or {}).items():
-            merged_values[form_id] = dict(fields or {})
+    def _guided_validation(case_root, session):
+        store = MaineFindingsFormsStore(case_root)
         try:
-            result = MaineFindingsFormsStore(case_root).complete_forms(
-                session["build_id"], form_values=merged_values, confirmed=True
-            )
+            result = store.complete_forms(session["build_id"], form_values=session["form_values"],
+                                          confirmed=True, persist_artifacts=False)
         except MaineFindingsFormsError as exc:
             _raise_findings_forms_error(exc)
-        session["form_values"] = merged_values
-        session["completion_id"] = result.get("completion_id") or ""
-        session["updated_at"] = _utc_now()
+        forms, active = _active_authority_forms()
+        available = {row["form_id"]: row for row in store.catalog(forms)["entries"]}
+        if (not active.get("build_id") or active["build_id"] != session.get("authority_build_id")
+                or not session.get("forms") or any(
+                    available.get(row["form_id"]) != row for row in session["forms"])):
+            raise HTTPException(409, "forms_session_source_changed")
+        return result
+
+    def _guided_action(session_id, payload, *, generate):
+        case_root = _bound_working_root()
+        if not payload.confirmed:
+            raise HTTPException(409, "explicit_confirmation_required")
+        session = _session_payload(case_root, session_id)
+        _merge_session_fields(session, payload)
+        if payload.reviewer_notes is not None:
+            session["reviewer_notes"] = payload.reviewer_notes
+        result = _guided_validation(case_root, session)
+        completion = result["completion"]
+        if generate:
+            if any(row["freshness_status"] not in {"current", "fresh", "verified_current"}
+                   for row in completion["forms"]):
+                raise HTTPException(409, "form_not_verified_current")
+            session["working_copy"] = completion
+            session["completion_id"] = result["completion_id"]
+        elif session.get("completion_id") != result["completion_id"]:
+            session.pop("working_copy", None)
+            session["completion_id"] = ""
         try:
-            _guided_form_session_store(case_root).replace(session, action="validate_guided_form_session")
+            session = _guided_form_session_store(case_root).replace(
+                session, action="generate_guided_form_session" if generate else "validate_guided_form_session"
+            )
         except IntakeWorkbenchError as exc:
-            raise HTTPException(status_code=int(exc.status_code), detail=exc.code) from None
-        return {
-            "status": result["status"],
-            "validation": result["completion"],
-            "artifacts": result["artifacts"],
-            "review_required": True,
-            "filing_ready": False,
-        }
+            raise HTTPException(exc.status_code, exc.code) from None
+        response = {"session": session, "session_id": session_id, "validation": completion,
+                    "status": result["status"], "artifacts": [], "filing_ready": False, "review_required": True}
+        if generate:
+            link = f"/api/forms/session/{session_id}/working-copy?revision={session['revision']}"
+            response.update(result, download_url=link)
+            response["artifacts"] = [{"filename": "form-working-copy.txt", "download_url": link}]
+        return response
+
+    @app.post("/api/forms/session/{session_id}/validate")
+    def forms_session_validate(session_id: str, payload: FormsSessionActionRequest) -> dict[str, Any]:
+        return _guided_action(session_id, payload, generate=False)
 
     @app.post("/api/forms/session/{session_id}/generate")
-    def forms_session_generate(
-        session_id: str, payload: FormsSessionActionRequest
-    ) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+    def forms_session_generate(session_id: str, payload: FormsSessionActionRequest) -> dict[str, Any]:
+        return _guided_action(session_id, payload, generate=True)
+
+    def _current_working_copy(case_root, session):
+        completion = session.get("working_copy")
+        if not completion or _guided_validation(case_root, session)["completion_id"] != session.get("completion_id"):
+            raise HTTPException(409, "session_completion_missing")
+        return MaineFindingsFormsStore.completion_text(completion).encode("utf-8")
+
+    @app.get("/api/forms/session/{session_id}/working-copy")
+    def forms_working_copy(session_id: str, revision: int | None = None) -> Response:
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
-        if payload.confirmed is not True:
-            raise HTTPException(status_code=409, detail="explicit_confirmation_required")
-        merged_values = dict(session.get("form_values") or {})
-        for form_id, fields in (payload.form_values or {}).items():
-            merged_values[form_id] = dict(fields or {})
-        try:
-            result = MaineFindingsFormsStore(case_root).complete_forms(
-                session["build_id"], form_values=merged_values, confirmed=True
-            )
-        except MaineFindingsFormsError as exc:
-            _raise_findings_forms_error(exc)
-        session["form_values"] = merged_values
-        session["completion_id"] = result.get("completion_id") or ""
-        session["updated_at"] = _utc_now()
-        try:
-            _guided_form_session_store(case_root).replace(session, action="generate_guided_form_session")
-        except IntakeWorkbenchError as exc:
-            raise HTTPException(status_code=int(exc.status_code), detail=exc.code) from None
-        return {
-            "status": result["status"],
-            **result,
-            "session_id": session_id,
-            "review_required": True,
-        }
+        if revision is not None and revision != session.get("revision"):
+            raise HTTPException(409, "forms_session_revision_conflict")
+        return Response(_current_working_copy(case_root, session), media_type="text/plain",
+                        headers={"Content-Disposition": 'attachment; filename="form-working-copy.txt"',
+                                 "Cache-Control": "no-store"})
 
     @app.get("/api/forms/session/{session_id}/receipt")
     def forms_session_receipt(session_id: str) -> dict[str, Any]:
-        case_root = active_case_root()
-        if case_root is None:
-            raise HTTPException(status_code=404, detail="active_matter_unavailable")
+        case_root = _bound_working_root()
         session = _session_payload(case_root, session_id)
         completion_id = str(session.get("completion_id") or "")
         if not completion_id:
@@ -11742,6 +11885,18 @@ if FastAPI is not None:
                 "session_id": session_id,
                 "review_required": True,
             }
+        if session.get("working_copy"):
+            artifact = _current_working_copy(case_root, session)
+            receipt = {"schema_version": "maine_form_completion_receipt_v1",
+                       "completion_id": completion_id, "review_build_id": session["build_id"],
+                       "document_id": session["document_id"], "revision_id": session["document_revision"],
+                       "authority_build_id": session["authority_build_id"],
+                       "selected_form_ids": session["selected_form_ids"],
+                       "artifact_sha256": hashlib.sha256(artifact).hexdigest(),
+                       "completion_sha256": session["working_copy"]["completion_sha256"],
+                       "blockers": session["working_copy"]["blockers"], "review_required": True, "filing_ready": False}
+            receipt["receipt_sha256"] = _json_sha(receipt)
+            return {"status": "pass", "receipt": receipt, "session_id": session_id, "review_required": True}
         receipt_path, _media_type = MaineFindingsFormsStore(case_root).resolve_artifact(
             str(session.get("build_id") or ""),
             "form-completion-receipt.json",
@@ -11768,13 +11923,25 @@ if FastAPI is not None:
             "review_required": True,
         }
 
-    def _review_access(request: Request, action: str):
+    def _review_access(request: Request, action: str, *, authenticate_filing: bool = False):
+        from legal.review.reviewer_identity import configured_filing_tenant
+
         identity = _require_local_dashboard_identity(request)
         root = _workspace_case_root()
         matter_id = str(request.headers.get("X-MFLL-Matter-Id") or "")
         if not matter_id or matter_id != _case_id(root):
             raise HTTPException(409, detail="review_active_matter_mismatch")
+        trusted_tenant = configured_filing_tenant(matter_id)
+        if trusted_tenant is not None and identity["tenant_id"] != trusted_tenant:
+            raise HTTPException(403, detail="review_tenant_scope_mismatch")
         scope = {**identity, "matter_id": matter_id}
+        if authenticate_filing:
+            # Check a supplied credential before writing to the tenant-bound
+            # audit chain. A rejected caller must not claim an empty chain.
+            principal = _authenticated_filing_reviewer(request, scope)
+            request.state.filing_reviewer = principal
+            if principal is not None:
+                scope.update(role="reviewer", reviewer_id=principal.reviewer_id)
         try:
             _local_agent_audit_store(root).record(action + "_requested", scope=scope, binding_sha256=hashlib.sha256(request.url.path.encode()).hexdigest())
         except Exception:
@@ -11794,6 +11961,17 @@ if FastAPI is not None:
             raise HTTPException(409, detail="review_audit_unavailable_reload_history") from None
         return {**result, "matter_id": scope["matter_id"]}
 
+    def _authenticated_filing_reviewer(request: Request, scope):
+        from legal.review.reviewer_identity import authenticate_reviewer
+
+        headers = request.headers.getlist("authorization")
+        if not headers:
+            return None
+        try:
+            return authenticate_reviewer(headers, tenant_id=scope["tenant_id"], matter_id=scope["matter_id"])
+        except ValueError as exc:
+            raise HTTPException(403, detail=str(exc)) from None
+
     # Shared by the matter-addressed authority router; aliases must not use a
     # weaker identity/audit path than the actual production desktop endpoints.
     app.state.private_review_access = _review_access
@@ -11806,7 +11984,8 @@ if FastAPI is not None:
         request: Request,
     ) -> dict[str, Any]:
         try:
-            case_root, scope = _review_access(request, "document_review_prepare")
+            case_root, scope = _review_access(request, "document_review_prepare", authenticate_filing=True)
+            reviewer = request.state.filing_reviewer
             document = get_workspace_document(case_root, document_id)
             source_ids = []
             for row in document.get("source_refs") or []:
@@ -11837,6 +12016,8 @@ if FastAPI is not None:
                 authority_result=authority_result,
                 facts=payload.facts,
                 records=load_case_search_records(case_root),
+                reviewer=reviewer,
+                reviewer_session_sha256=hashlib.sha256(scope["client_session_id"].encode("ascii")).hexdigest(),
             )
             return _review_result(case_root, scope, "document_review_prepare", result)
         except DocumentWorkspaceError as exc:
@@ -11851,7 +12032,8 @@ if FastAPI is not None:
         request: Request,
     ) -> dict[str, Any]:
         try:
-            case_root, scope = _review_access(request, "document_review_commit")
+            case_root, scope = _review_access(request, "document_review_commit", authenticate_filing=True)
+            reviewer = request.state.filing_reviewer
             result = commit_review_decision(
                 case_root,
                 document_id,
@@ -11864,6 +12046,9 @@ if FastAPI is not None:
                 attested=payload.attested,
                 notes=payload.notes,
                 claim_annotations=payload.claim_annotations,
+                reviewer=reviewer,
+                reviewer_session_sha256=hashlib.sha256(scope["client_session_id"].encode("ascii")).hexdigest(),
+                privacy_attested=payload.privacy_attested,
             )
             return _review_result(case_root, scope, "document_review_commit", result)
         except DocumentWorkspaceError as exc:
@@ -11934,6 +12119,9 @@ if FastAPI is not None:
     def _public_filing_packet_artifacts(
         case_root: Path, result: dict[str, Any]
     ) -> list[dict[str, Any]]:
+        from legal.review.filing_packet import FILING_COPY_NAME, FILING_COPY_STORAGE, MAX_FILE_BYTES
+        from legal.security.durable_io import read_bounded_regular_file
+
         _prune_filing_packet_artifacts()
         store = ReviewedFilingPacketStore(case_root)
         public: list[dict[str, Any]] = []
@@ -11942,11 +12130,18 @@ if FastAPI is not None:
             if not isinstance(raw, dict):
                 continue
             name = str(raw.get("name") or "")
-            try:
-                path, media_type = store.resolve_artifact(build_id, name)
-            except ReviewedFilingPacketError:
-                continue
-            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            packet = result.get("packet") or {}
+            if name == FILING_COPY_NAME and packet.get("filing_copy_storage") == FILING_COPY_STORAGE:
+                # Not a disk artifact. read_current_artifact revalidates the
+                # ledger and current sources before producing the exact bytes.
+                actual = packet["filing_copy_sha256"]
+                media_type = "text/plain"
+            else:
+                try:
+                    path, media_type = store.resolve_artifact(build_id, name)
+                    actual = hashlib.sha256(read_bounded_regular_file(path, max_bytes=MAX_FILE_BYTES)).hexdigest()
+                except (ReviewedFilingPacketError, OSError):
+                    continue
             if str(raw.get("sha256") or "") and actual != str(raw.get("sha256") or ""):
                 continue
             token = secrets.token_hex(32)
@@ -11986,7 +12181,16 @@ if FastAPI is not None:
                 try:
                     active = store.active(document_id=document_id)
                     if active.get("status") == "pass":
-                        active["artifacts"] = _public_filing_packet_artifacts(case_root, active)
+                        if (active.get("packet") or {}).get("filing_ready") is True:
+                            try:
+                                store.revalidate_filing(active["packet"], **_filing_source_context(case_root))
+                            except (ReviewedFilingPacketError, ReviewLedgerError):
+                                active = {
+                                    "status": "stale", "artifacts": [], "review_required": True,
+                                    "packet": {"filing_ready": False, "blockers": ["filing_packet_approval_stale"]},
+                                }
+                        if active.get("status") == "pass":
+                            active["artifacts"] = _public_filing_packet_artifacts(case_root, active)
                     result["active"] = active
                 except ReviewedFilingPacketError:
                     result["active"] = None
@@ -12069,30 +12273,36 @@ if FastAPI is not None:
         except ReviewedFilingPacketError as exc:
             _raise_filing_packet_error(exc)
 
+    def _filing_source_context(case_root: Path) -> dict[str, Any]:
+        current_authority_build_id = ""
+        manifest_sha = ""
+        current_forms = []
+        try:
+            service = AuthorityProductService()
+            authority_status = service.status()
+            if authority_status.get("status") == "pass":
+                current_authority_build_id = str(authority_status.get("build_id") or "")
+                manifest_sha = str(authority_status.get("authority_manifest_sha256") or "")
+            current_forms = list(service.list_forms(limit=500).get("forms") or [])
+        except (FileNotFoundError, ValueError, OSError):
+            current_authority_build_id = manifest_sha = ""
+        return {
+            "current_authority_build_id": current_authority_build_id,
+            "current_authority_manifest_sha256": manifest_sha,
+            "current_forms": current_forms,
+            "current_records": load_case_search_records(case_root),
+        }
+
     @app.post("/api/reviewed-filing-packet/documents/{document_id}/build")
     def reviewed_filing_packet_build(
         document_id: str, payload: FilingPacketBuildRequest, request: Request
     ) -> dict[str, Any]:
         try:
             case_root, scope = _review_access(request, "filing_packet_build")
-            authority_status = AuthorityProductService().status()
-            current_authority_build_id = (
-                str(authority_status.get("build_id") or "")
-                if authority_status.get("status") == "pass"
-                else ""
-            )
-            try:
-                current_forms = list(
-                    AuthorityProductService().list_forms(limit=500).get("forms") or []
-                )
-            except (FileNotFoundError, ValueError, OSError):
-                current_forms = []
             result = ReviewedFilingPacketStore(case_root).build(
                 document_id,
                 approved=payload.approved,
-                current_authority_build_id=current_authority_build_id,
-                current_forms=current_forms,
-                current_records=load_case_search_records(case_root),
+                **_filing_source_context(case_root),
             )
             result["artifacts"] = _public_filing_packet_artifacts(case_root, result)
             return _review_result(case_root, scope, "filing_packet_build", result)
@@ -12115,7 +12325,7 @@ if FastAPI is not None:
             _raise_filing_packet_error(exc)
 
     @app.get("/api/reviewed-filing-packet/artifacts/{token}")
-    def reviewed_filing_packet_artifact(token: str):
+    def reviewed_filing_packet_artifact(token: str, request: Request):
         _prune_filing_packet_artifacts()
         with _filing_packet_artifact_lock:
             binding = dict(_filing_packet_artifacts.get(str(token or "")) or {})
@@ -12130,20 +12340,31 @@ if FastAPI is not None:
         ):
             raise HTTPException(status_code=404, detail="filing_packet_artifact_not_available")
         try:
-            path, media_type = ReviewedFilingPacketStore(case_root).resolve_artifact(
-                str(binding.get("build_id") or ""), str(binding.get("filename") or "")
+            if binding.get("filename") == "verified-filing-copy.txt":
+                root, scope = _review_access(request, "filing_copy_download", authenticate_filing=True)
+                if root != case_root or request.state.filing_reviewer is None:
+                    raise HTTPException(403, detail="filing_reviewer_authentication_required")
+            raw, media_type, filename = ReviewedFilingPacketStore(case_root).read_current_artifact(
+                str(binding.get("build_id") or ""), str(binding.get("filename") or ""),
+                filing_context=lambda: _filing_source_context(case_root),
             )
+            if filename == "verified-filing-copy.txt":
+                _review_result(case_root, scope, "filing_copy_download", {"status": "pass"})
+        except (DocumentWorkspaceError, ReviewLedgerError):
+            raise HTTPException(409, detail="filing_packet_approval_stale") from None
         except ReviewedFilingPacketError as exc:
             _raise_filing_packet_error(exc)
-        actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        actual = hashlib.sha256(raw).hexdigest()
         if actual != str(binding.get("sha256") or ""):
             raise HTTPException(status_code=409, detail="filing_packet_artifact_hash_mismatch")
-        return FileResponse(
-            path,
-            filename=path.name,
+        return Response(
+            raw,
             media_type=media_type,
-            content_disposition_type="attachment",
-            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            headers={
+                "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                "X-MFLL-Filing-Gate-Status": "allowed" if filename == "verified-filing-copy.txt" else "review_required",
+                "Content-Disposition": f'attachment; filename="{filename}"',
+            },
         )
 
     def _raise_authority_impact_error(exc: AuthorityImpactError) -> None:
@@ -12362,12 +12583,14 @@ if FastAPI is not None:
             case_root = _workspace_case_root()
             paths = workspace_paths(case_root)
             source = find_preserved_source(case_root, document_id, extension=".docx")
-            return list_docx_paragraphs(
+            document = get_workspace_document(case_root, document_id)
+            rows = list_docx_paragraphs(
                 source_path=source,
                 allowed_source_root=paths.sources,
                 start=start,
                 limit=limit,
             )
+            return {**rows, "revision_id": document["current_revision_id"], "review_required": True}
         except DocumentWorkspaceError as exc:
             _raise_workspace_error(exc)
 
@@ -12387,6 +12610,8 @@ if FastAPI is not None:
             paths = workspace_paths(case_root)
             document = get_workspace_document(case_root, document_id)
             source = find_preserved_source(case_root, document_id, extension=".docx")
+            if payload.revision_id and payload.revision_id != document["current_revision_id"]:
+                raise HTTPException(409, "tracked_docx_revision_changed")
             artifact_id = uuid.uuid4().hex
             output = paths.exports / (
                 f"{document_id}-{str(document['current_revision_id'])}-{artifact_id}.docx"
@@ -12398,7 +12623,10 @@ if FastAPI is not None:
                 allowed_output_root=paths.exports,
                 operations=payload.operations,
                 author=payload.author,
+                expected_source_sha256=payload.source_sha256,
             )
+            if get_workspace_document(case_root, document_id)["current_revision_id"] != document["current_revision_id"]:
+                raise HTTPException(409, "tracked_docx_revision_changed")
             gate_headers = _document_workspace_filing_gate_headers(case_root, document_id)
             record_artifact_event(
                 case_root,
@@ -12407,7 +12635,7 @@ if FastAPI is not None:
                 format_name="docx",
                 artifact_sha256=str(result["sha256"]),
                 size_bytes=int(result["size_bytes"]),
-                tracked_changes=True,
+                tracked_changes=result["tracked_changes"],
             )
             _prune_document_workspace_artifacts()
             with _document_workspace_artifact_lock:
@@ -12432,7 +12660,9 @@ if FastAPI is not None:
                 "source_sha256": result["source_sha256"],
                 "edit_count": result["edit_count"],
                 "edits": result["edits"],
-                "tracked_changes": True,
+                "tracked_changes": result["tracked_changes"],
+                "ooxml": result["ooxml"],
+                "revision_id": document["current_revision_id"],
                 "original_preserved": True,
                 "review_required": True,
                 "filing_ready": False,
@@ -12469,6 +12699,9 @@ if FastAPI is not None:
                 for path in paths.exports.glob(f"*-{artifact_id}.docx")
                 if path.is_file() and not path.is_symlink()
             ]
+            current = get_workspace_document(case_root, binding["document_id"])
+            if current["current_revision_id"] != binding["revision_id"]:
+                raise HTTPException(409, "tracked_docx_revision_changed")
             if len(candidates) != 1:
                 raise DocumentWorkspaceError(
                     "artifact_not_found", "The artifact was not found.", status_code=404
@@ -15292,10 +15525,15 @@ if FastAPI is not None:
         source_id: str,
         start_offset: int | None = None,
         end_offset: int | None = None,
+        build_id: str | None = None,
     ) -> dict[str, Any]:
-        source_id = str(source_id or "").strip()[:240]
-        if not source_id:
+        source_id = str(source_id or "").strip()
+        if not source_id or len(source_id) > 240:
             raise HTTPException(status_code=400, detail="source_id_required")
+        if (start_offset is None) != (end_offset is None) or (
+            start_offset is not None and (start_offset < 0 or end_offset <= start_offset)
+        ):
+            raise HTTPException(422, "source_span_offsets_invalid")
         try:
             product = AuthorityProductService()
             if start_offset is not None and end_offset is not None:
@@ -15306,10 +15544,12 @@ if FastAPI is not None:
                 )
             else:
                 payload = product.get_source(source_id)
-            if payload.get("status") == "pass":
-                return payload
-        except Exception:
-            pass
+        except (ValueError, OSError, RuntimeError):
+            payload = _authority_unavailable()
+        if payload.get("status") == "pass" or build_id is not None:
+            return _checked_authority_source(payload, build_id)
+        if start_offset is not None:
+            raise HTTPException(404, "admitted_source_span_unavailable")
         if official_authority_required():
             # Source IDs in the authority lane cannot resolve through a seed
             # manifest or a same-named private record after admission fails.

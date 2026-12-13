@@ -17,9 +17,11 @@ import uuid
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from legal.model_orchestration.hardware import profile_hardware
+from legal.productivity.backup_recovery import MARKER, PRODUCTIVITY_STATE, seal_recovery, verified_recovery
 from legal.security.durable_io import (
     atomic_write_bytes,
     exclusive_file_lock,
@@ -183,12 +185,21 @@ class ProductivitySuiteStore:
         }
 
     def _load(self) -> dict[str, Any]:
+        recovered = (self.case_root / MARKER).exists()
         if not self.state_path.exists():
+            if recovered:
+                raise ProductivitySuiteError("recovery_state_unavailable", status_code=409)
             return self._initial()
         try:
-            envelope = strict_json_load_path(
-                self.state_path, max_bytes=_MAX_STATE_BYTES, require_object=True
-            )
+            expected_scope = self.scope
+            if recovered:
+                raw = read_bounded_regular_file(self.state_path, max_bytes=_MAX_STATE_BYTES)
+                expected_scope = verified_recovery(self.case_root, PRODUCTIVITY_STATE, raw)["source_scope"]
+                envelope = json.loads(raw)
+            else:
+                envelope = strict_json_load_path(
+                    self.state_path, max_bytes=_MAX_STATE_BYTES, require_object=True
+                )
             value = self.encryptor.decrypt_json(envelope)
         except Exception as exc:
             raise ProductivitySuiteError(
@@ -196,13 +207,18 @@ class ProductivitySuiteStore:
                 "The encrypted productivity state could not be opened.",
                 status_code=409,
             ) from exc
-        if value.get("schema") != SCHEMA_VERSION or value.get("scope") != self.scope:
+        if value.get("schema") != SCHEMA_VERSION or value.get("scope") != expected_scope:
             raise ProductivitySuiteError(
                 "cross_matter_access_denied", "The requested matter scope does not match.", status_code=404
             )
         return value
 
+    def _require_live(self) -> None:
+        if (self.case_root / MARKER).exists():
+            raise ProductivitySuiteError("isolated_recovery_read_only", status_code=409)
+
     def _save(self, value: dict[str, Any]) -> None:
+        self._require_live()
         self.root.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(
             self.state_path,
@@ -211,6 +227,7 @@ class ProductivitySuiteStore:
         )
 
     def _mutate(self, action: str, ids: list[str], callback):  # type: ignore[no-untyped-def]
+        self._require_live()
         with exclusive_file_lock(self.lock_path):
             value = self._load()
             result = callback(value)
@@ -237,6 +254,7 @@ class ProductivitySuiteStore:
         path = folder / f"{safe_id}.{suffix}"
         if path.exists() and path.is_symlink():
             raise ProductivitySuiteError("artifact_symlink_refused", status_code=409)
+        self._require_live()
         atomic_write_bytes(path, content, mode=0o600)
         return {
             "artifact_id": safe_id,
@@ -879,10 +897,11 @@ class ProductivitySuiteStore:
                     referenced_chunks.add(digest)
                 except ProductivitySuiteError as exc:
                     blockers.append(exc.code)
-            if len(assembled) != int(row.get("size") or -1) or _digest(bytes(assembled)) != str(row.get("sha256") or ""):
+            size = row.get("size")
+            if type(size) is not int or len(assembled) != size or _digest(bytes(assembled)) != str(row.get("sha256") or ""):
                 blockers.append("backup_file_integrity_failed")
-        expected_count = int(package.get("file_count") or -1)
-        if expected_count != len(files):
+        expected_count = package.get("file_count")
+        if type(expected_count) is not int or expected_count != len(files):
             blockers.append("backup_file_count_mismatch")
         return {
             "status": "pass" if not blockers else "blocked",
@@ -893,6 +912,7 @@ class ProductivitySuiteStore:
         }
 
     def run_backup(self, payload: dict[str, Any]) -> dict[str, Any]:
+        self._require_live()
         schedule_id = _safe_id(payload.get("schedule_id"), "schedule_id")
         with exclusive_file_lock(self.lock_path):
             value = self._load()
@@ -905,14 +925,16 @@ class ProductivitySuiteStore:
             chunk_count = 0
             reused_chunk_count = 0
             for path in sorted(self.case_root.rglob("*")):
-                if not path.is_file() or path.is_symlink() or backup_root in path.parents:
+                if path.is_symlink() or path.resolve() != path:
+                    raise ProductivitySuiteError("backup_source_link_refused", status_code=409)
+                if not path.is_file() or path.name in {".productivity.lock", ".review.lock"}:
                     continue
                 try:
                     raw = read_bounded_regular_file(path, max_bytes=_MAX_BACKUP_FILE)
-                except Exception:
-                    continue
+                except OSError as exc:
+                    raise ProductivitySuiteError("backup_source_unavailable_or_oversized", status_code=409) from exc
                 if total + len(raw) > _MAX_BACKUP_TOTAL:
-                    break
+                    raise ProductivitySuiteError("backup_total_size_limit_exceeded", status_code=413)
                 relative = str(path.relative_to(self.case_root)).replace("\\", "/")
                 chunks = []
                 raw_chunks = [raw[offset : offset + _BACKUP_CHUNK_BYTES] for offset in range(0, len(raw), _BACKUP_CHUNK_BYTES)] or [b""]
@@ -973,7 +995,10 @@ class ProductivitySuiteStore:
             value["revision"] += 1
             self._save(value)
             retention = int(schedule["retention_count"])
-            existing = sorted(backup_root.glob("backup_*.json.enc"), key=lambda p: p.stat().st_mtime, reverse=True)
+            owned = {r["backup_id"] for r in value["backups"] if r.get("schedule_id") == schedule_id}
+            existing = sorted((p for p in backup_root.glob("backup_*.json.enc")
+                               if p.name.removesuffix(".json.enc") in owned and not p.is_symlink()),
+                              key=lambda p: p.stat().st_mtime_ns, reverse=True)
             for old in existing[retention:]:
                 old.unlink(missing_ok=True)
             return receipt
@@ -989,6 +1014,8 @@ class ProductivitySuiteStore:
             package = self.encryptor.decrypt_json(envelope)
         except Exception as exc:
             raise ProductivitySuiteError("backup_integrity_failed", status_code=409) from exc
+        if package.get("backup_id") != safe_backup_id:
+            raise ProductivitySuiteError("backup_identity_mismatch", status_code=409)
         if package.get("schema_version") == "encrypted_matter_backup_v2":
             verification = self._verify_incremental_package(backup_root, package)
             valid = verification["status"] == "pass"
@@ -1066,6 +1093,7 @@ class ProductivitySuiteStore:
     def restore_backup(self, backup_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Restore into a new recovery directory without touching live matter files."""
 
+        self._require_live()
         safe_backup_id = _safe_id(backup_id, "backup_id")
         if payload.get("confirmed") is not True:
             raise ProductivitySuiteError("backup_restore_confirmation_required", status_code=409)
@@ -1080,39 +1108,57 @@ class ProductivitySuiteStore:
             raise ProductivitySuiteError("backup_integrity_failed", status_code=409) from exc
         if package.get("matter_scope") != self.scope:
             raise ProductivitySuiteError("cross_matter_access_denied", status_code=404)
+        if package.get("backup_id") != safe_backup_id:
+            raise ProductivitySuiteError("backup_identity_mismatch", status_code=409)
         verification = self.verify_backup(safe_backup_id)
         if verification["status"] != "pass":
             raise ProductivitySuiteError("backup_integrity_failed", status_code=409)
-        recovery_root = backup_root / "recovery" / safe_backup_id
-        if recovery_root.exists():
-            raise ProductivitySuiteError("backup_recovery_already_exists", status_code=409)
-        recovery_root.mkdir(parents=True, exist_ok=False)
-        restored: list[dict[str, Any]] = []
-        total = 0
-        for row in package.get("files", []):
-            relative = Path(str(row.get("path") or ""))
-            if relative.is_absolute() or ".." in relative.parts or not relative.parts:
-                raise ProductivitySuiteError("backup_path_invalid", status_code=409)
-            if package.get("schema_version") == "encrypted_matter_backup_v2":
-                chunks = row.get("chunks") if isinstance(row.get("chunks"), list) else []
-                raw = b"".join(self._read_backup_chunk(backup_root, str(digest)) for digest in chunks)
-            else:
-                raw = base64.b64decode(str(row.get("content") or ""), validate=True)
-            if _digest(raw) != row.get("sha256"):
-                raise ProductivitySuiteError("backup_integrity_failed", status_code=409)
-            target = (recovery_root / relative).resolve()
-            if recovery_root.resolve() not in target.parents:
-                raise ProductivitySuiteError("backup_path_invalid", status_code=409)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(target, raw, mode=0o600)
-            restored.append({"path": relative.as_posix(), "sha256": _digest(raw), "size": len(raw)})
-            total += len(raw)
+        recovery_parent = backup_root / "recovery"
+        recovery_root = recovery_parent / safe_backup_id
+        try:
+            if recovery_parent.is_symlink() or recovery_parent.resolve() != recovery_parent:
+                raise ProductivitySuiteError("backup_recovery_root_link_refused", status_code=409)
+            recovery_parent.mkdir(parents=True, exist_ok=True)
+            with exclusive_file_lock(recovery_parent / ".restore.lock"):
+                if recovery_root.exists() or recovery_root.is_symlink():
+                    raise ProductivitySuiteError("backup_recovery_already_exists", status_code=409)
+                with TemporaryDirectory(dir=recovery_parent, prefix=".r-") as directory:
+                    staged = Path(directory) / "payload"
+                    staged.mkdir(mode=0o700)
+                    restored: list[dict[str, Any]] = []
+                    total = 0
+                    for row in package.get("files", []):
+                        relative = Path(str(row.get("path") or ""))
+                        if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                            raise ProductivitySuiteError("backup_path_invalid", status_code=409)
+                        if package.get("schema_version") == "encrypted_matter_backup_v2":
+                            chunks = row.get("chunks") if isinstance(row.get("chunks"), list) else []
+                            raw = b"".join(self._read_backup_chunk(backup_root, str(digest)) for digest in chunks)
+                        else:
+                            raw = base64.b64decode(str(row.get("content") or ""), validate=True)
+                        if _digest(raw) != row.get("sha256"):
+                            raise ProductivitySuiteError("backup_integrity_failed", status_code=409)
+                        target = (staged / relative).resolve()
+                        if staged not in target.parents:
+                            raise ProductivitySuiteError("backup_path_invalid", status_code=409)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        atomic_write_bytes(target, raw, mode=0o600)
+                        if _digest(read_bounded_regular_file(target, max_bytes=_MAX_BACKUP_TOTAL)) != row["sha256"]:
+                            raise ProductivitySuiteError("backup_restore_integrity_failed", status_code=409)
+                        restored.append({"path": relative.as_posix(), "sha256": _digest(raw), "size": len(raw)})
+                        total += len(raw)
+                    seal_recovery(staged, recovery_root, self.case_root, restored)
+                    staged.rename(recovery_root)
+        except OSError as exc:
+            raise ProductivitySuiteError("backup_restore_incomplete", status_code=503) from exc
         recovery_matter_id = f"recovery_{_digest({'scope': self.scope, 'backup_id': safe_backup_id})[:20]}"
         receipt = {
             "backup_id": safe_backup_id,
             "status": "restored_to_separate_recovery_directory",
             "file_count": len(restored),
             "total_bytes": total,
+            "restored_hashes_verified": True,
+            "restored_files_sha256": _digest(restored),
             "recovery_token": _digest(str(recovery_root))[:24],
             "recovery_matter": {
                 "recovery_matter_id": recovery_matter_id,

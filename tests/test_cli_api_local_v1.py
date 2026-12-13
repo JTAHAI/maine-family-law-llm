@@ -54,9 +54,19 @@ def test_cli_smoke_sources_ask_draft_and_doctor() -> None:
     assert "not filing-ready" in draft.stdout
 
 
-def test_api_endpoints_use_same_safety_and_sources() -> None:
+def test_api_endpoints_use_same_safety_and_sources(monkeypatch, tmp_path) -> None:
     pytest.importorskip("fastapi")
     from maine_family_law_llm import api
+
+    # This is the seed-manifest exercise. Never pick up an operator's active
+    # authority store or matter library, including on a developer workstation.
+    source = tmp_path / "fictional-project"
+    source.mkdir()
+    monkeypatch.chdir(source)
+    monkeypatch.setenv("MAINE_FAMILY_LAW_DATA_ROOT", str(tmp_path / "empty-authority"))
+    monkeypatch.setenv("MFL_CASE_LIBRARY_PATH", str(tmp_path / "empty-library.json"))
+    library = api.AuthorityLibraryService(repo_root=source)
+    monkeypatch.setattr(api, "AuthorityLibraryService", lambda: library)
 
     assert api.app is not None
     assert api.healthz()["status"] == "ok"

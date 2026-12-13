@@ -62,7 +62,8 @@ def merge_privacy_findings(deterministic: dict[str, Any], presidio: dict[str, An
         for row in combined
     }
     presidio_keys: set[tuple[str, int, int]] = set()
-    for row in (presidio or {}).get("findings") or []:
+    accepted = (presidio or {}).get("status") == "pass"
+    for row in ((presidio or {}).get("findings") or []) if accepted else []:
         if not isinstance(row, dict):
             continue
         key = (str(row.get("entity_type")), int(row.get("start") or 0), int(row.get("end") or 0))
@@ -70,6 +71,10 @@ def merge_privacy_findings(deterministic: dict[str, Any], presidio: dict[str, An
         if not any((str(item.get("entity_type")), int(item.get("start") or 0), int(item.get("end") or 0)) == key for item in combined):
             combined.append(dict(row))
     combined.sort(key=lambda row: (int(row.get("start") or 0), int(row.get("end") or 0), str(row.get("entity_type") or "")))
+    for row in combined:
+        key = (str(row.get("entity_type")), row.get("start"), row.get("end"))
+        row["detectors"] = [name for name, keys in (("mfl_deterministic", deterministic_keys),
+                                                    ("presidio", presidio_keys)) if key in keys]
     counts: dict[str, int] = {}
     for row in combined:
         name = str(row.get("entity_type") or "UNKNOWN")
@@ -92,7 +97,7 @@ def merge_privacy_findings(deterministic: dict[str, Any], presidio: dict[str, An
         "detectors": ["mfl_deterministic", *( ["presidio"] if presidio and presidio.get("status") == "pass" else [])],
         "presidio_status": (presidio or {}).get("status", "not_run"),
         "deterministic_finding_count": len(deterministic.get("findings") or []),
-        "presidio_finding_count": len((presidio or {}).get("findings") or []),
+        "presidio_finding_count": len(presidio_keys),
         "disagreements": disagreements,
         "complete_detection_guaranteed": False,
         "review_required": True,

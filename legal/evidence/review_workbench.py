@@ -3,9 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import secrets
-import threading
 import time
+from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, UTC
 from difflib import SequenceMatcher
@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from legal.documents.docx_engine import create_docx_from_text
+from legal.productivity.backup_recovery import MARKER, REVIEW_STATE, verified_recovery
+from legal.security.durable_io import atomic_write_bytes, durable_append_text, exclusive_file_lock, read_bounded_regular_file
+from legal.security.local_encryption import LocalEnvelopeEncryptor, default_matter_passphrase
 
 _DATE_RE = re.compile(
     r"\b(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}/\d{2,4}|"
@@ -22,12 +25,21 @@ _DATE_RE = re.compile(
     re.IGNORECASE,
 )
 _DATE_RANGE_RE = re.compile(r"\bbetween\s+(.+?)\s+and\s+(.+?)\b", re.IGNORECASE)
-_SENTENCE_RE = re.compile(r"[^\n.!?]+(?:[.!?]+|$)", re.MULTILINE)
+_SENTENCE_RE = re.compile(r"(?:[^\n.!?]|\.(?=\d|[ \t]+\d{1,2},))+(?:[.!?]+|$)", re.MULTILINE)
+_ATTACHMENT_RE = re.compile(r"\b(?:attached|attachments?|enclos(?:ed|ures?)|see exhibit)\b[:\s-]*(.*)", re.I)
+_COURT_SOURCES = {"order", "court_order", "judgment", "decree", "court_finding", "decision", "court_decision"}
+_INCOMPLETE_RE = re.compile(r"fail|error|blocked|unreadable|partial|pending|unprocessed|truncated|skipped|(?<!not_)required", re.I)
+_MAX_TEXT = 500_000
+_EVENT_EDIT_FIELDS = (
+    "date_value", "date_range", "date_precision", "date_type", "event_label", "classification",
+    "source_record_id", "source_hash", "source_block", "source_binding_status", "source_text_sha256",
+    "notes", "issue_tags", "actor_refs", "participant_refs", "child_impact_tags", "reviewer_status",
+)
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _NEGATION_MARKERS = (" not ", " no ", " never ", " failed ", " refused ", " unpaid ", " denied ", " without ")
 _ALLEGATION_MARKERS = (" alleges ", " alleged ", " claims ", " states ", " reported ", " says ")
 _OBSERVATION_MARKERS = (" observed ", " saw ", " received ", " attached ", " shows ", " notes ", " records ")
-_FINDING_MARKERS = (" the court finds ", " found ", " ordered ", " it is ordered ", " judgment ", " decree ", " order entered ")
+_FINDING_RE = re.compile(r"^(?:the )?court (?:hereby )?(?:finds?|found|orders?|determines?)\b|^it is (?:hereby )?ordered\b", re.I)
 _QUALIFICATION_MARKERS = (" however ", " but ", " except ", " unless ", " to the extent ", " according to ")
 _ALTERNATIVE_MARKERS = (" because ", " due to ", " since ", " after ", " while ", " during ")
 _CLAIM_REVIEW_STATUSES = {
@@ -122,7 +134,7 @@ def _normalize_date(value: str) -> str:
             return datetime.strptime(raw, fmt).date().isoformat()
         except ValueError:
             continue
-    return raw.casefold()
+    return "unknown"
 
 
 def _parse_date_value(value: str | None) -> str | None:
@@ -146,9 +158,11 @@ def _as_date(value: str | None) -> date | None:
 
 def _sentence_rows(text: str) -> Iterable[tuple[str, int, int]]:
     for match in _SENTENCE_RE.finditer(text):
-        sentence = " ".join(match.group(0).split())
+        raw = match.group(0)
+        sentence = raw.strip()
         if sentence:
-            yield sentence, match.start(), match.end()
+            start = match.start() + len(raw) - len(raw.lstrip())
+            yield sentence, start, start + len(sentence)
 
 
 def _sentence_context(text: str, start: int, end: int, radius: int = 120) -> str:
@@ -165,10 +179,12 @@ def _source_display(value: Any) -> str:
 
 
 def _record_text(row: dict[str, Any]) -> str:
-    for key in ("text", "derived_text", "content", "text_excerpt", "snippet"):
+    for key in ("text_content", "text", "derived_text", "content", "text_excerpt", "snippet"):
         value = row.get(key)
+        if key == "text_excerpt" and str(value or "").startswith("Inventory-only ") and not row.get("text_content"):
+            continue
         if isinstance(value, str) and value.strip():
-            return _safe_text(value, limit=500_000)
+            return value
     return ""
 
 
@@ -186,31 +202,235 @@ def _date_type(sentence: str, source_type: str, fallback: str = "unknown/other")
         return "payment date"
     if any(term in lowered for term in (" school ", " medical ", " doctor ", " therapist ", " clinic ")):
         return "medical/school record date"
-    if source_type in {"email", "text", "sms", "message"}:
+    if source_type in {"email", "text", "sms", "message"} and re.search(r"\b(sent|received|timestamp|dated)\b", lowered):
         return "message timestamp"
+    if any(marker in lowered for marker in _ALLEGATION_MARKERS):
+        return "alleged event date"
     return fallback
 
 
 def _assertion_classification(sentence: str, source_type: str) -> str:
-    lowered = f" {_safe_text(sentence).casefold()} "
-    if any(marker in lowered for marker in _FINDING_MARKERS):
-        return "found"
-    if any(marker in lowered for marker in _OBSERVATION_MARKERS) or source_type in {"email", "text", "sms", "message"}:
-        return "observed"
-    if any(marker in lowered for marker in _ALLEGATION_MARKERS):
+    flags = _assertion_flags(sentence)
+    if flags["quoted"] or flags["attributed"] or flags["uncertain"] or flags["contested"]:
         return "alleged"
+    if source_type.casefold() in _COURT_SOURCES and _FINDING_RE.match(sentence.strip()):
+        return "found"
+    lowered = f" {_safe_text(sentence).casefold()} "
+    if any(marker in lowered for marker in _OBSERVATION_MARKERS):
+        return "observed"
     return "observed" if source_type in {"medical", "school"} else "alleged"
 
 
-def _confidence_basis(sentence: str, date_count: int, source_hash: str) -> str:
+def _assertion_flags(sentence: str) -> dict[str, bool]:
+    lowered = f" {re.sub(r'[^a-z0-9]+', ' ', sentence.casefold())} "
+    return {
+        "attributed": bool(re.search(r"\b(?:alleg\w+|claim\w*|states?|stated|report\w*|says?|said|according to|wrote|testified)\b", lowered)),
+        "quoted": bool(re.search(r'["“”‘’]|(?:^|\s)\x27\S', sentence)),
+        "uncertain": bool(re.search(r"\b(?:may|might|possibly|perhaps|unclear|uncertain|believe\w*|appears?)\b", lowered)),
+        "contested": bool(re.search(r"\b(?:dispute\w*|contest\w*|denies|denied|disagree\w*)\b", lowered)),
+        "negated": any(term in lowered for term in _NEGATION_MARKERS) or "n t " in lowered,
+        "qualified": any(term in lowered for term in _QUALIFICATION_MARKERS),
+    }
+
+
+def _confidence_basis(sentence: str, date_count: int, source_hash: str, source_type: str) -> str:
     bits = ["deterministic_rule"]
     if date_count:
         bits.append("explicit_date_match")
     if source_hash:
         bits.append("source_hash_bound")
-    if any(marker in f" {_safe_text(sentence).casefold()} " for marker in _FINDING_MARKERS):
+    if _assertion_classification(sentence, source_type) == "found":
         bits.append("court_finding_language")
     return ",".join(bits)
+
+
+def _source_span(record: dict[str, Any], start: int, end: int) -> dict[str, Any]:
+    # Never imply a byte, PDF, or original-document offset for an indexed text field.
+    return {
+        "block_id": record.get("block_id") or None, "page_number": record["page_number"],
+        "span_start": start, "span_end": end, "offset_basis": "indexed_record_text",
+        "text_field": record["text_field"], "offset_unit": "unicode_code_point", "end_exclusive": True,
+        "text_sha256": record["text_sha256"],
+    }
+
+
+def _record_digest(rows: Iterable[dict[str, Any]]) -> str:
+    fields = ("evidence_id", "source_hash", "text_sha256", "text_field", "page_number", "block_id",
+              "page_count", "parser_status", "ocr_status", "source_type", "title", "speaker",
+              "duplicate_group", "parent_evidence_id", "issue_tags", "incomplete", "text_truncated")
+    return _sha(sorted(_sha({key: row.get(key) for key in fields}) for row in rows))
+
+
+def _selected_rows(rows: list[dict[str, Any]], ids: Iterable[str]) -> list[dict[str, Any]]:
+    selected = set(ids)
+    return [r for r in rows if not selected or r["evidence_id"] in selected or r["parent_evidence_id"] in selected]
+
+
+def _stale(binding: dict[str, Any], by_id: dict[str, dict[str, Any]], prefix: str = "") -> bool:
+    identity = binding.get(prefix + "record_id") if prefix else binding.get("source_record_id")
+    if not identity:
+        return False
+    current = by_id.get(identity)
+    return not current or not current.get("source_hash") or (
+        binding.get(prefix + "source_hash") != current["source_hash"]
+        or binding.get(prefix + "source_text_sha256") != current["text_sha256"]
+    )
+
+
+def _next_revision(row: dict[str, Any], payload: dict[str, Any], kind: str) -> int:
+    revision = int(row.get("revision", 1))
+    expected = payload.get("expected_revision")
+    # Allow legacy first edits, but never allow blind overwrites of prior decisions.
+    if (expected is None and revision > 1) or (expected is not None and (type(expected) is not int or expected != revision)):
+        raise ValueError(f"{kind}_revision_conflict")
+    return revision + 1
+
+
+def _actor(payload: dict[str, Any]) -> str:
+    return _safe_text(payload.get("reviewer_name") or "reviewer", limit=120)
+
+
+def _validate_event(event: dict[str, Any], before: dict[str, Any] | None = None) -> None:
+    if event.get("classification") not in {"observed", "alleged", "found", "disputed", "unknown"}:
+        raise ValueError("event_classification_invalid")
+    if event["classification"] == "found" and (not before or before.get("classification") != "found"
+            or event.get("source_record_id") != before.get("source_record_id") or event["event_label"] != before["event_label"]):
+        raise ValueError("event_finding_requires_extracted_court_source")
+    if event.get("reviewer_status") not in {"review_required", "needs_review", "reviewed_with_qualification"}:
+        raise ValueError("event_reviewer_status_invalid")
+    if event.get("date_type") not in _DATE_TYPES:
+        raise ValueError("event_date_type_invalid")
+    if event.get("date_precision") not in {"day", "month", "year", "approximate", "uncertain", "range", "unknown", "exact"}:
+        raise ValueError("event_date_precision_invalid")
+    raw = event.get("date_value")
+    value = _as_date(raw)
+    if raw != "unknown" and not value:
+        raise ValueError("event_date_invalid")
+    interval = event.get("date_range") or {}
+    start, end = (_as_date(interval.get(key)) for key in ("start", "end"))
+    if not value and not start and not end and all(interval.get(k) in (None, "unknown", "") for k in ("start", "end")):
+        event.update(date_range={"start": None, "end": None}, date_precision="unknown")
+        return
+    if not start or not end or end < start or (value and not start <= value <= end):
+        raise ValueError("event_date_range_invalid")
+    event.update(date_value=value.isoformat() if value else "unknown",
+                 date_range={"start": start.isoformat(), "end": end.isoformat()})
+    if start != end:
+        event["date_precision"] = "range"
+
+
+def _index_timeline(timeline: dict[str, Any]) -> None:
+    events = timeline["events"]
+    records_by_date: dict[str, set[str]] = {}
+    events_by_date: dict[str, list[str]] = {}
+    conflicts = []
+    dated = []
+    for event in events:
+        event["conflicts"] = []
+        value = event.get("date_value")
+        if not _as_date(value) or event.get("date_precision") in {"range", "uncertain", "approximate", "month", "year"}:
+            continue
+        if event.get("source_record_id"):
+            records_by_date.setdefault(value, set()).add(event["source_record_id"])
+        events_by_date.setdefault(value, []).append(event["event_id"])
+        dated.append((event, _tokenize(event["event_label"])))
+    comparisons = 0
+    for i, (left, tokens) in enumerate(dated):
+        for j in range(i):
+            if comparisons >= 50000:
+                break
+            comparisons += 1
+            right, terms = dated[j]
+            if left["source_record_id"] != right["source_record_id"] and left["date_value"] != right["date_value"] and len(tokens & terms) >= 3:
+                left["conflicts"].append(right["event_id"])
+                right["conflicts"].append(left["event_id"])
+        if comparisons >= 50000:
+            break
+    for event, _ in dated:
+        if event["conflicts"]:
+            conflicts.append({"conflict_id": _safe_id("conflict", event["event_id"], sorted(event["conflicts"])),
+                              "conflict_type": "conflicting_dates", "event_id": event["event_id"],
+                              "conflicting_event_ids": sorted(event["conflicts"]), "review_required": True,
+                              "does_not_prove": "Potential date conflict only. Compare the exact sources."})
+    dates = sorted(date.fromisoformat(value) for value in events_by_date)
+    ranges = [{"start": (left + timedelta(days=1)).isoformat(), "end": (right - timedelta(days=1)).isoformat(),
+               "days_missing": (right - left).days - 1, "review_required": True,
+               "does_not_prove": "An empty date range does not prove nothing happened."}
+              for left, right in zip(dates, dates[1:]) if (right - left).days > 1]
+    timeline.update(records_by_date={k: sorted(v) for k, v in records_by_date.items()}, events_by_date=events_by_date,
+                    conflicts=conflicts, empty_date_ranges=ranges, date_span={
+                        "earliest": dates[0].isoformat() if dates else None, "latest": dates[-1].isoformat() if dates else None})
+    timeline["coverage"].update(records_with_dated_events=len(set().union(*records_by_date.values())),
+                                unprocessed_conflict_pairs=len(dated) * (len(dated) - 1) // 2 - comparisons)
+    timeline["generation"] = _sha(sorted((row["event_id"], row.get("revision", 1)) for row in events))
+
+
+def _scope_coverage(all_rows, rows):
+    selected = {r["evidence_id"] for r in rows}
+    excluded = sorted({r["evidence_id"] for r in all_rows} - selected)
+    failed = [r for r in rows if r["incomplete"] and not r["text_truncated"]]
+    truncated = [r for r in rows if r["text_truncated"]]
+    processed = [r for r in rows if not (r["incomplete"] or r["text_truncated"])]
+    # Count proven pages only. An unpaged text row does not prove a multipage PDF was fully parsed.
+    def pages(items):
+        return len({(r["parent_evidence_id"] or r["evidence_id"], r["page_number"]) for r in items if r["page_number"]})
+    unknown = [r for r in rows if not r["page_number"]]
+    return {
+        "source_generation": _record_digest(rows),
+        "total_discovered_records": len(all_rows), "selected_records": len(rows),
+        "processed_records": len(processed), "processed_pages": pages(processed),
+        "excluded_record_count": len(excluded),
+        "exclusions": [{"record_id": k, "reason": "outside_selected_scope"} for k in excluded],
+        "failed_records": len(failed), "failed_pages": pages(failed),
+        "empty_records": sum(not row["text"] for row in rows),
+        "unprocessed_records": len(truncated), "unprocessed_record_ids": [r["evidence_id"] for r in truncated],
+        "records_without_page_identity": len(unknown),
+        "duplicate_records": sum(n - 1 for n in Counter(r["duplicate_group"] for r in rows).values()),
+        "search_complete_in_selected_text": bool(rows) and not failed and not truncated,
+    }
+
+
+def _attachment_references(rows):
+    for row in rows:
+        if not row["source_hash"]:
+            continue
+        for sentence, start, end in _sentence_rows(row["text"]):
+            match = _ATTACHMENT_RE.search(sentence)
+            if match:
+                yield {
+                    "source_record_id": row["evidence_id"], "source_hash": row["source_hash"],
+                    "attachment_label": (match.group(1).strip(" .:") or sentence)[:300],
+                    "exact_source_span": sentence[:2000],
+                    "source_span": _source_span(row, start, min(end, start + 2000)),
+                    "review_required": True,
+                }
+
+
+def _attachment_view(item, rows, selected_ids=None):
+    result = {**item, "revision": item.get("revision", 1), "stale": False, "candidates": []}
+    if rows is None:
+        return result
+    scope = _selected_rows(rows, selected_ids or item.get("scope_ids") or [])
+    by_id = {r["evidence_id"]: r for r in scope}
+    result["scope_changed"] = item.get("source_generation") != _record_digest(scope)
+    result["stale"] = (_stale(item, by_id) or _stale(item, by_id, "linked_")
+                       or (result["scope_changed"] and item["coverage_state"] == "absent_in_selected_scope"))
+    result["effective_coverage_state"] = "not_yet_reviewed" if result["stale"] else item["coverage_state"]
+    if result["scope_changed"]:
+        result["current_selected_record_ids"] = sorted(by_id)
+    terms = _tokenize(item["attachment_label"]) - {"the", "an", "attached", "file", "see", "attachment"}
+    for row in scope:
+        if row["evidence_id"] == item["source_record_id"] or not row["source_hash"]:
+            continue
+        overlap = terms & _tokenize(row["title"] + " " + row["text"])
+        if overlap or row["parent_evidence_id"] == item["source_record_id"]:
+            result["candidates"].append({"record_id": row["evidence_id"], "source_hash": row["source_hash"],
+                                         "title": row["title"], "matched_terms": sorted(overlap),
+                                         "review_required": True})
+    result["candidates"].sort(key=lambda c: (-len(c["matched_terms"]), c["record_id"]))
+    result["omitted_candidates"] = max(0, len(result["candidates"]) - 50)
+    result["candidates"] = result["candidates"][:50]
+    return result
 
 
 def _event_signature(event: dict[str, Any]) -> str:
@@ -270,7 +490,20 @@ class EvidenceReviewStore:
         self.root.mkdir(parents=True, exist_ok=True)
         self.state_path = self.root / "evidence-review-state.json"
         self.history_path = self.root / "evidence-review-history.jsonl"
-        self._lock = threading.Lock()
+        if self.root.resolve() != self.root:
+            raise ValueError("evidence_review_root_invalid")
+
+    @property
+    def _lock(self):
+        return exclusive_file_lock(self.root / ".review.lock")
+
+    def _cipher(self, scope: str = "") -> LocalEnvelopeEncryptor:
+        matter_scope = scope or _sha(str(self.case_root))[:24]
+        return LocalEnvelopeEncryptor(default_matter_passphrase() + ":evidence-review:" + matter_scope)
+
+    def _require_live(self):
+        if (self.case_root / MARKER).exists():
+            raise ValueError("isolated_recovery_read_only")
 
     def _default_state(self) -> dict[str, Any]:
         return {
@@ -318,25 +551,37 @@ class EvidenceReviewStore:
 
     def _load_state(self) -> dict[str, Any]:
         if not self.state_path.exists():
+            self._require_live()
             return self._default_state()
         try:
-            payload = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except Exception:
-            return self._default_state()
-        if not isinstance(payload, dict):
-            return self._default_state()
+            data = read_bounded_regular_file(self.state_path, max_bytes=128 * 1024 * 1024)
+            payload = json.loads(data)
+            grant = verified_recovery(self.case_root, REVIEW_STATE, data) if (self.case_root / MARKER).exists() else {}
+            # Read existing v1 work in place, migrate at the next deliberate save.
+            if isinstance(payload, dict) and "encrypted_review" in payload:
+                payload = self._cipher(grant.get("source_scope", "")).decrypt_json(payload["encrypted_review"])
+            if (not isinstance(payload, dict) or payload.get("schema_version") != "evidence_review_workbench_v1"
+                    or payload.get("matter_id") != grant.get("source_id", self.case_root.name) or not isinstance(payload.get("timeline"), dict)):
+                raise ValueError("invalid_review_payload")
+        except Exception as exc:
+            raise ValueError("evidence_review_state_unreadable") from exc
         return payload
 
     def _save_state(self, state: dict[str, Any]) -> None:
+        self._require_live()
         state["last_updated_at"] = _utc_now()
-        temporary = self.state_path.parent / f".{self.state_path.name}.{secrets.token_hex(8)}.tmp"
-        temporary.write_text(json.dumps(state, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8", newline="\n")
-        temporary.replace(self.state_path)
+        data = json.dumps({"encrypted_review": self._cipher().encrypt_json(state)}).encode("utf-8")
+        if len(data) > 128 * 1024 * 1024:
+            raise ValueError("evidence_review_state_limit")
+        atomic_write_bytes(self.state_path, data)
 
     def _append_history_log(self, entry: dict[str, Any]) -> None:
-        with self.history_path.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(entry, sort_keys=True, ensure_ascii=False))
-            handle.write("\n")
+        self._require_live()
+        # The full history lives in the encrypted store. Keep notes and labels out of the audit index.
+        public = {name: entry[name] for name in ("history_id", "generated_at", "action", "entity_type",
+                  "before_sha256", "after_sha256", "review_required") if name in entry}
+        public["entity_sha256"] = _sha(str(entry.get("entity_id", "")))
+        durable_append_text(self.history_path, json.dumps(public, sort_keys=True) + "\n")
 
     def _record_history(self, state: dict[str, Any], entry: dict[str, Any]) -> None:
         state.setdefault("review_history", []).append(entry)
@@ -682,12 +927,23 @@ class EvidenceReviewStore:
             text = _record_text(raw)
             if not text:
                 warnings.append(f"record_text_missing:{evidence_id}")
+            if len(text) > _MAX_TEXT:
+                warnings.append(f"record_text_truncated:{evidence_id}")
+            field = next((name for name in ("text_content", "text", "derived_text", "content", "text_excerpt", "snippet")
+                          if text and raw.get(name) == text), "")
+            incomplete = bool(_INCOMPLETE_RE.search(" ".join(str(raw.get(k, "")) for k in
+                              ("parser_status", "ocr_status", "archive_status", "processing_status"))))
             rows.append({
                 "evidence_id": evidence_id,
+                "parent_evidence_id": _safe_text(raw.get("parent_evidence_id"), limit=120),
+                "speaker": _safe_text(raw.get("speaker") or raw.get("sender") or raw.get("author"), limit=200),
                 "title": _safe_text(raw.get("title") or raw.get("subject") or evidence_id, limit=300),
-                "source_type": _safe_text(raw.get("source_type") or raw.get("document_type") or "record", limit=80),
+                "source_type": _safe_text(raw.get("source_type") or raw.get("document_type") or "record", limit=80).casefold(),
                 "source_hash": _safe_text(raw.get("source_hash") or raw.get("sha256") or "", limit=64).lower(),
-                "text": text[:500_000],
+                "text": text[:_MAX_TEXT],
+                "text_field": field,
+                "text_truncated": len(text) > _MAX_TEXT or field in {"snippet", "text_excerpt"},
+                "incomplete": incomplete or not text or bool(raw.get("unprocessed_count")) or bool(raw.get("truncated")),
                 "text_sha256": _sha(text),
                 "page_number": max(0, int(raw.get("page_number") or 0)),
                 "page_count": max(1, int(raw.get("page_count") or raw.get("page_number") or 1)),
@@ -697,10 +953,13 @@ class EvidenceReviewStore:
                 "parser_status": _safe_text(raw.get("parser_status"), limit=80),
                 "ocr_status": _safe_text(raw.get("ocr_status"), limit=80),
                 "issue_tags": list(raw.get("issue_lanes") or raw.get("issue_tags") or []) if isinstance(raw.get("issue_lanes") or raw.get("issue_tags"), list) else [],
-                "duplicate_group": _safe_text(raw.get("canonical_evidence_id") or raw.get("canonical_document_key") or raw.get("evidence_id") or "", limit=120),
+                "duplicate_group": _safe_text(raw.get("canonical_evidence_id") or raw.get("canonical_document_key") or raw.get("source_hash") or raw.get("sha256") or evidence_id, limit=120),
                 "source_locator": _source_display(raw.get("source_locator") or raw.get("source_path") or raw.get("filename") or raw.get("title") or evidence_id),
                 "records_found": [],
             })
+        groups = Counter(row["duplicate_group"] for row in rows)
+        for row in rows:
+            row["duplicate"] = groups[row["duplicate_group"]] > 1
         return rows, warnings
 
     def _extract_events_from_record(self, record: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -719,27 +978,34 @@ class EvidenceReviewStore:
                     })
                 continue
             for match in dates:
+                value = _normalize_date(match.group(0))
                 event = {
-                    "event_id": _safe_id("event", record["evidence_id"], sentence, match.group(0), start, end),
+                    "event_id": _safe_id("event", record["evidence_id"], record["source_hash"], record["text_sha256"], match.start(), start, end),
                     "event_label": sentence[:240],
+                    "speaker": record["speaker"],
+                    "assertion_flags": _assertion_flags(sentence),
+                    "exact_source_span": sentence,
                     "classification": _assertion_classification(sentence, record["source_type"]),
-                    "date_value": _normalize_date(match.group(0)),
-                    "date_range": {"start": _normalize_date(match.group(0)), "end": _normalize_date(match.group(0))},
-                    "date_precision": "day",
+                    "date_value": value,
+                    "date_range": {"start": value, "end": value},
+                    "date_precision": "unknown" if value == "unknown" else "day",
                     "date_type": _date_type(sentence, record["source_type"]),
                     "source_record_id": record["evidence_id"],
                     "source_block": {
-                        "block_id": record.get("block_id") or None,
-                        "page_number": record["page_number"],
-                        "span_start": start,
-                        "span_end": end,
+                        **_source_span(record, start, end),
+                        "date_span_start": start + match.start(),
+                        "date_span_end": start + match.end(),
                         "context": _sentence_context(text, start, end),
                     },
                     "source_hash": record["source_hash"],
+                    "source_text_sha256": record["text_sha256"],
+                    "revision": 1,
+                    "pending_correction": None,
+                    "stale": False,
                     "actor_refs": [],
                     "participant_refs": [],
                     "issue_tags": list(record.get("issue_tags") or []),
-                    "confidence_basis": _confidence_basis(sentence, len(dates), record["source_hash"]),
+                    "confidence_basis": _confidence_basis(sentence, len(dates), record["source_hash"], record["source_type"]),
                     "extraction_method": "deterministic_rule",
                     "reviewer_status": "review_required",
                     "conflicts": [],
@@ -749,6 +1015,7 @@ class EvidenceReviewStore:
                     "child_impact_tags": [],
                     "review_required": True,
                 }
+                event["original_extraction"] = {k: event.get(k) for k in _EVENT_EDIT_FIELDS}
                 events.append(event)
         return events, undated
 
@@ -766,13 +1033,23 @@ class EvidenceReviewStore:
     ) -> dict[str, Any]:
         with self._lock:
             state = self._load_state()
-            rows, warnings = self._records(records, selected_record_ids)
             selected = {str(item).strip() for item in (selected_record_ids or []) if str(item).strip()}
+            all_rows, warnings = self._records(records)
+            rows = _selected_rows(all_rows, selected)
+            if selected - {r["evidence_id"] for r in rows}:
+                raise ValueError("source_record_not_found_in_active_matter")
+            saved = state.setdefault("reviewed_events", {})
+            for previous in state["timeline"].get("events", []):
+                if previous.get("correction_history") or previous.get("extraction_method") == "manual":
+                    saved[previous["event_id"]] = previous
+            by_id = {r["evidence_id"]: r for r in rows}
             source_type_filter = {str(item).strip().casefold() for item in (source_types or []) if str(item).strip()}
             issue_filter = {str(item).strip().casefold() for item in (issue_tags or []) if str(item).strip()}
             assertion_filter = {str(item).strip().casefold() for item in (allegation_observation_finding or []) if str(item).strip()}
             start_date = _as_date(date_start)
             end_date = _as_date(date_end)
+            if (date_start and not start_date) or (date_end and not end_date) or (start_date and end_date and end_date < start_date):
+                raise ValueError("timeline_date_filter_invalid")
             extracted: list[dict[str, Any]] = []
             undated_records: list[dict[str, Any]] = []
             records_by_date: dict[str, list[str]] = {}
@@ -791,12 +1068,19 @@ class EvidenceReviewStore:
                     continue
                 selected_records.append(record)
                 duplicate_groups.setdefault(record["duplicate_group"] or record["source_hash"] or record["evidence_id"], []).append(record["evidence_id"])
-                if record["parser_status"] and any(marker in record["parser_status"].casefold() for marker in ("fail", "error", "blocked", "required")):
+                if _INCOMPLETE_RE.search(record["parser_status"]):
                     parser_ocr_failures.append({"record_id": record["evidence_id"], "status": record["parser_status"], "kind": "parser"})
-                if record["ocr_status"] and any(marker in record["ocr_status"].casefold() for marker in ("fail", "error", "blocked", "required")):
+                if _INCOMPLETE_RE.search(record["ocr_status"]):
                     parser_ocr_failures.append({"record_id": record["evidence_id"], "status": record["ocr_status"], "kind": "ocr"})
                 events, undated = self._extract_events_from_record(record)
+                events.extend(item for item in saved.values()
+                              if item.get("extraction_method") == "manual" and item.get("source_record_id") == record["evidence_id"])
                 for event in events:
+                    event = saved.get(event["event_id"], event)
+                    if event.get("source_record_id") not in by_id:
+                        continue
+                    event["stale"] = _stale(event, by_id)
+                    event["conflicts"] = []
                     if assertion_filter and event["classification"] not in assertion_filter and event["date_type"] not in assertion_filter:
                         continue
                     event_date = _as_date(event["date_value"])
@@ -805,7 +1089,7 @@ class EvidenceReviewStore:
                     if end_date and event_date and event_date > end_date:
                         continue
                     extracted.append(event)
-                    records_by_date.setdefault(event["date_value"], []).append(record["evidence_id"])
+                    records_by_date.setdefault(event["date_value"], []).append(event["source_record_id"])
                     events_by_date.setdefault(event["date_value"], []).append(event["event_id"])
                 undated_records.extend([
                     {
@@ -828,45 +1112,15 @@ class EvidenceReviewStore:
                 if len(ids) > 1
             ]
 
-            for left_index, left in enumerate(extracted):
-                for right in extracted[left_index + 1 :]:
-                    if left["source_record_id"] == right["source_record_id"]:
-                        continue
-                    if left["date_value"] == right["date_value"]:
-                        continue
-                    shared_terms = _tokenize(left["event_label"]) & _tokenize(right["event_label"])
-                    if len(shared_terms) < 3:
-                        continue
-                    left.setdefault("conflicts", []).append(right["event_id"])
-                    right.setdefault("conflicts", []).append(left["event_id"])
-
-            dates = sorted({event["date_value"] for event in extracted if _as_date(event["date_value"])})
-            empty_ranges: list[dict[str, Any]] = []
-            if len(dates) >= 2:
-                prev = _as_date(dates[0])
-                for current in dates[1:]:
-                    dt = _as_date(current)
-                    if prev and dt and (dt - prev).days > 1:
-                        empty_ranges.append({
-                            "start": (prev + timedelta(days=1)).isoformat(),
-                            "end": (dt - timedelta(days=1)).isoformat(),
-                            "days_missing": (dt - prev).days - 1,
-                            "review_required": True,
-                            "does_not_prove": "An empty date range does not prove nothing happened; it only shows no selected record was dated in that interval.",
-                        })
-                    prev = dt
-
-            if extracted:
-                earliest = min((d for d in (_as_date(item["date_value"]) for item in extracted) if d), default=None)
-                latest = max((d for d in (_as_date(item["date_value"]) for item in extracted) if d), default=None)
-            else:
-                earliest = latest = None
-
-            for record in rows:
+            pairs_checked = 0
+            for record in selected_records:
                 text = record["text"]
-                for other in rows:
+                for other in selected_records:
                     if other["evidence_id"] <= record["evidence_id"]:
                         continue
+                    if pairs_checked >= 1000 or len(near_duplicate_candidates) >= 200:
+                        break
+                    pairs_checked += 1
                     score = SequenceMatcher(None, text[:4000], other["text"][:4000]).ratio() if text or other["text"] else 0.0
                     if score >= 0.86 and record["source_hash"] != other["source_hash"]:
                         near_duplicate_candidates.append({
@@ -876,7 +1130,7 @@ class EvidenceReviewStore:
                             "same_duplicate_group": record["duplicate_group"] == other["duplicate_group"],
                             "review_required": True,
                         })
-                if len(near_duplicate_candidates) >= 200:
+                if pairs_checked >= 1000 or len(near_duplicate_candidates) >= 200:
                     break
 
             build_material = {
@@ -885,7 +1139,8 @@ class EvidenceReviewStore:
                 "issue_tags": sorted(issue_filter),
                 "source_types": sorted(source_type_filter),
                 "assertion_filter": sorted(assertion_filter),
-                "records": [record["evidence_id"] for record in selected_records],
+                "records": _record_digest(selected_records),
+                "date_start": date_start, "date_end": date_end,
             }
             fingerprint = _sha(build_material)
             build_id = fingerprint[:24]
@@ -903,39 +1158,29 @@ class EvidenceReviewStore:
                     "date_end": date_end,
                 },
                 "events": extracted,
-                "conflicts": [
-                    {
-                        "conflict_id": _safe_id("conflict", item.get("event_id"), item.get("conflicts")),
-                        "conflict_type": "conflicting_dates",
-                        "event_id": item.get("event_id"),
-                        "conflicting_event_ids": sorted(set(item.get("conflicts") or [])),
-                        "review_required": True,
-                        "does_not_prove": "Conflicting dates remain visible and require source review.",
-                    }
-                    for item in extracted
-                    if item.get("conflicts")
-                ],
                 "duplicate_groups": exact_duplicate_groups,
                 "near_duplicate_candidates": near_duplicate_candidates[:200],
                 "records_by_date": records_by_date,
                 "events_by_date": events_by_date,
                 "undated_records": undated_records,
-                "empty_date_ranges": empty_ranges,
-                "date_span": {"earliest": earliest.isoformat() if earliest else None, "latest": latest.isoformat() if latest else None},
                 "coverage": {
-                    "total_records_considered": len(rows),
+                    **_scope_coverage(all_rows, selected_records),
+                    "total_records_considered": len(all_rows),
                     "selected_records": len(selected_records),
-                    "records_with_dated_events": len(records_by_date),
-                    "records_without_explicit_dates": len(undated_records),
+                    "records_with_dated_events": len({event["source_record_id"] for event in extracted if _as_date(event["date_value"])}),
+                    "records_without_explicit_dates": sum(not _DATE_RE.search(row["text"]) for row in selected_records),
+                    "unprocessed_duplicate_pairs": len(selected_records) * (len(selected_records) - 1) // 2 - pairs_checked,
                     "duplicate_group_count": len(exact_duplicate_groups),
                     "near_duplicate_candidate_count": len(near_duplicate_candidates),
                     "parser_ocr_failure_count": len(parser_ocr_failures),
                 },
                 "parser_ocr_failures": parser_ocr_failures,
             }
-            state["timeline"] = timeline
-            self._record_history(state, _history_entry(action="build_timeline", entity_type="timeline", entity_id=build_id, before=None, after=timeline, summary=f"Built timeline from {len(selected_records)} selected record(s)."))
-            self._save_state(state)
+            _index_timeline(timeline)
+            if not cancel_requested:
+                state["timeline"] = timeline
+                self._record_history(state, _history_entry(action="build_timeline", entity_type="timeline", entity_id=build_id, before=None, after=timeline, summary=f"Built timeline from {len(selected_records)} selected record(s)."))
+                self._save_state(state)
             return {
                 "schema_version": "evidence_timeline_response_v1",
                 "matter_id": state.get("matter_id") or self.case_root.name,
@@ -949,13 +1194,18 @@ class EvidenceReviewStore:
                 "review_required": True,
             }
 
-    def get_timeline(self, *, limit: int = 200, offset: int = 0) -> dict[str, Any]:
+    def get_timeline(self, *, limit: int = 200, offset: int = 0, records=None) -> dict[str, Any]:
         with self._lock:
             state = self._load_state()
             timeline = dict(state.get("timeline") or self._default_state()["timeline"])
             events = list(timeline.get("events") or [])
             start = max(0, int(offset or 0))
             end = start + max(0, int(limit or 0))
+            if records is not None:
+                by_id = {r["evidence_id"]: r for r in self._records(records)[0]}
+                for event in events[start:end]:
+                    event["stale"] = _stale(event, by_id)
+                    event.setdefault("revision", 1)
             return {
                 "schema_version": "evidence_timeline_response_v1",
                 "matter_id": state.get("matter_id") or self.case_root.name,
@@ -1001,6 +1251,7 @@ class EvidenceReviewStore:
         return {
             "source_record_id": source["evidence_id"],
             "source_hash": actual_hash,
+            "source_text_sha256": source["text_sha256"],
             "source_block": {
                 "record_id": source["evidence_id"],
                 "block_id": source.get("block_id") or "",
@@ -1031,8 +1282,11 @@ class EvidenceReviewStore:
                 "participant_refs": list(payload.get("participant_refs") or []),
                 "issue_tags": list(payload.get("issue_tags") or []),
                 "confidence_basis": _safe_text(payload.get("confidence_basis") or "review_required", limit=200),
-                "extraction_method": _safe_text(payload.get("extraction_method") or "manual", limit=80),
-                "reviewer_status": _safe_text(payload.get("reviewer_status") or "review_required", limit=80),
+                "extraction_method": "manual",
+                "reviewer_status": "review_required",
+                "revision": 1,
+                "pending_correction": None,
+                "stale": False,
                 "conflicts": list(payload.get("conflicts") or []),
                 "duplicate_group": _safe_text(payload.get("duplicate_group") or "", limit=120),
                 "correction_history": [],
@@ -1040,9 +1294,12 @@ class EvidenceReviewStore:
                 "child_impact_tags": list(payload.get("child_impact_tags") or []),
                 "review_required": True,
             }
+            _validate_event(event)
+            event["original_extraction"] = {k: event.get(k) for k in _EVENT_EDIT_FIELDS}
             timeline.setdefault("events", []).append(event)
+            _index_timeline(timeline)
             state["timeline"] = timeline
-            state.setdefault("review_history", []).append(_history_entry(action="create", entity_type="event", entity_id=event["event_id"], before=None, after=event, summary=f"Manual event added: {event['event_label']}"))
+            state.setdefault("review_history", []).append(_history_entry(action="create", entity_type="event", entity_id=event["event_id"], before=None, after=event, summary="Manual event added."))
             self._append_history_log(state["review_history"][-1])
             self._save_state(state)
             return {"status": "pass", "event": event, "review_required": True}
@@ -1058,30 +1315,73 @@ class EvidenceReviewStore:
                 if str(event.get("event_id") or "") != str(event_id or ""):
                     continue
                 before = dict(event)
+                revision = _next_revision(event, payload, "event")
+                action = payload.get("action") or "commit"
+                if action not in {"commit", "propose", "accept", "reject"}:
+                    raise ValueError("event_action_invalid")
+                reason = _safe_text(payload.get("reason") or payload.get("notes"), limit=500)
+                if not reason:
+                    raise ValueError("event_correction_reason_required")
+                pending = event.get("pending_correction")
+                deciding = action in {"accept", "reject"}
+                if bool(pending) != deciding:
+                    raise ValueError("event_proposal_state_conflict")
+                rows = list(records)
+                by_id = {r["evidence_id"]: r for r in self._records(rows)[0]}
+                if _stale(event, by_id) and action != "reject":
+                    raise ValueError("event_source_changed")
+                previous = {k: before.get(k) for k in _EVENT_EDIT_FIELDS}
+                event.setdefault("original_extraction", previous)
+                changes = {key: payload[key] for key in _EVENT_EDIT_FIELDS
+                           if key not in {"source_block", "source_text_sha256", "source_binding_status"}
+                           and payload.get(key) is not None}
+                if deciding:
+                    if changes:
+                        raise ValueError("event_proposal_decision_cannot_edit")
+                    changes = pending["changes"]
+                else:
+                    if not changes:
+                        raise ValueError("event_correction_fields_required")
+                    if "source_record_id" in changes or "source_hash" in changes:
+                        binding = self._event_source_binding(payload, rows)
+                        if not binding["source_record_id"]:
+                            raise ValueError("source_rebind_record_required")
+                        changes.update(binding)
+                        if binding["source_record_id"] != event["source_record_id"]:
+                            changes.update(exact_source_span="", speaker=by_id[binding["source_record_id"]]["speaker"],
+                                           assertion_flags={}, confidence_basis="manual_source_rebind")
+                    if "date_value" in changes and not changes.get("date_range"):
+                        changes["date_range"] = {"start": changes["date_value"], "end": changes["date_value"]}
+                candidate = {**event, **changes}
+                if action != "reject":
+                    if _stale(candidate, by_id):
+                        raise ValueError("event_source_changed")
+                    _validate_event(candidate, before)
+                    changes.update({key: candidate[key] for key in ("date_value", "date_range", "date_precision")})
                 correction = {
-                    "corrected_at": _utc_now(),
-                    "previous": {k: before.get(k) for k in ("date_value", "date_range", "date_precision", "date_type", "event_label", "classification", "source_record_id", "source_hash", "source_block", "source_binding_status")},
-                    "updated_by": _safe_text(payload.get("reviewer_name") or payload.get("reviewer") or "reviewer", limit=120),
-                    "reason": _safe_text(payload.get("reason") or payload.get("notes") or "", limit=500),
+                    "revision": revision, "action": action, "corrected_at": _utc_now(),
+                    "previous": previous, "changes": changes, "updated_by": _actor(payload), "reason": reason,
+                    "proposal_revision": pending["revision"] if pending else None,
                 }
+                if action in {"accept", "commit"}:
+                    event.update(changes)
+                event["pending_correction"] = correction if action == "propose" else None
+                event["revision"] = revision
                 event["correction_history"] = list(event.get("correction_history") or []) + [correction]
-                for key in ("event_label", "classification", "date_value", "date_range", "date_precision", "date_type", "notes", "issue_tags", "actor_refs", "participant_refs", "child_impact_tags", "reviewer_status"):
-                    if key in payload:
-                        event[key] = payload[key]
-                if "source_record_id" in payload or "source_hash" in payload:
-                    event.update(self._event_source_binding(payload, records))
                 event["review_required"] = True
+                state.setdefault("reviewed_events", {})[event_id] = event
                 events[index] = event
                 timeline["events"] = events
                 state["timeline"] = timeline
-                history = _history_entry(action="patch", entity_type="event", entity_id=event_id, before=before, after=event, summary="Event corrected with append-only history.")
+                _index_timeline(timeline)
+                history = _history_entry(action=action, entity_type="event", entity_id=event_id, before=before, after=event, summary="Event review recorded with append-only history.")
                 state.setdefault("review_history", []).append(history)
                 self._append_history_log(history)
                 self._save_state(state)
                 return {"status": "pass", "event": event, "history": event["correction_history"], "review_required": True}
             raise KeyError("event_not_found")
 
-    def get_event_history(self, event_id: str) -> dict[str, Any]:
+    def get_event_history(self, event_id: str, *, records=None) -> dict[str, Any]:
         with self._lock:
             state = self._load_state()
             timeline = dict(state.get("timeline") or self._default_state()["timeline"])
@@ -1090,14 +1390,19 @@ class EvidenceReviewStore:
                 None,
             )
             if event is None:
+                event = state.get("reviewed_events", {}).get(event_id)
+            if event is None:
                 raise KeyError("event_not_found")
+            if records is not None:
+                event["stale"] = _stale(event, {r["evidence_id"]: r for r in self._records(records)[0]})
+            event.setdefault("revision", 1)
             history = [row for row in state.get("review_history", []) if row.get("entity_type") == "event" and row.get("entity_id") == event_id]
             return {
                 "status": "pass",
                 "event_id": event_id,
                 "event": event,
                 "history": history,
-                "source_drill_down_available": bool(event.get("source_record_id") and event.get("source_hash")),
+                "source_drill_down_available": bool(event.get("source_record_id") and event.get("source_hash") and not event.get("stale")),
                 "review_required": True,
             }
 
@@ -1111,11 +1416,19 @@ class EvidenceReviewStore:
             selected_ids_found = {str(record.get("evidence_id") or "") for record in selected_records}
             if any(item not in selected_ids_found for item in selected_ids):
                 raise ValueError("claim_source_record_not_found_in_active_matter")
+            if payload.get("promoted_from_record_id") and payload["promoted_from_record_id"] not in selected_ids_found:
+                raise ValueError("claim_source_record_not_found_in_active_matter")
+            if any(not record["source_hash"] for record in selected_records):
+                raise ValueError("claim_source_hash_unavailable")
             statement = _safe_text(payload.get("statement") or payload.get("claim") or "", limit=2000)
             if not statement:
                 raise ValueError("claim_statement_required")
             claim = {
                 "claim_id": _safe_id("claim", time.time_ns(), statement, payload.get("scope")),
+                "revision": 1,
+                "stale": False,
+                "source_generation": _record_digest(selected_records),
+                "scope_ids": sorted(set(selected_ids)),
                 "statement": statement,
                 "claim_type": _safe_text(payload.get("claim_type") or "factual_claim", limit=80),
                 "scope": _safe_text(payload.get("scope") or "selected_records", limit=120),
@@ -1172,12 +1485,16 @@ class EvidenceReviewStore:
                 card_base = {
                     "record_id": record["evidence_id"],
                     "record_classification": _assertion_classification(sentence, record["source_type"]),
+                    "assertion_flags": _assertion_flags(sentence),
+                    "speaker": record["speaker"],
+                    "source_text_sha256": record["text_sha256"],
                     "source_hash": record["source_hash"],
                     "date_context": {
                         "date_value": next(( _normalize_date(match.group(0)) for match in _DATE_RE.finditer(sentence) ), "unknown"),
                         "date_type": _date_type(sentence, record["source_type"]),
                     },
-                    "source_span": {"page_number": record["page_number"], "span_start": start, "span_end": end},
+                    "source_span": _source_span(record, start, min(start + 2000, end)),
+                    "excerpt_truncated": len(sentence) > 2000,
                     "exact_source_span": sentence[:2000],
                     "context_window": context,
                     "match_explanation": f"{match_overlap} token(s) overlap with the claim statement.",
@@ -1195,14 +1512,14 @@ class EvidenceReviewStore:
                     alternative_cards.append({**card_base, "relationship": "alternative_explanation"})
                 else:
                     support_cards.append({**card_base, "relationship": "supports"})
-                if record.get("parser_status") or record.get("ocr_status"):
+                if record["incomplete"] or record["text_truncated"]:
                     caveat_cards.append({
                         **card_base,
                         "relationship": "authenticity_reliability_caveat",
                         "match_explanation": "Parser/OCR status suggests this source may need extra review.",
                         "source_status": {"parser_status": record.get("parser_status"), "ocr_status": record.get("ocr_status")},
                     })
-                if record.get("duplicate_group"):
+                if record["duplicate"]:
                     unresolved_cards.append({**card_base, "relationship": "unresolved", "match_explanation": "A duplicate group exists; compare copies before relying on wording."})
         if not support_cards and not contradict_cards and not qualify_cards:
             missing_cards.append({
@@ -1238,13 +1555,15 @@ class EvidenceReviewStore:
             "outside_scope": outside_cards[:100],
             "authenticity_reliability_caveat": caveat_cards[:100],
             "unresolved": unresolved_cards[:100],
+            "omitted_card_count": sum(max(len(cards) - 100, 0) for cards in
+                                      (support_cards, contradict_cards, qualify_cards, alternative_cards, caveat_cards, unresolved_cards)),
             "automated_disposition": automated_disposition,
             "disposition_blockers": disposition_blockers,
             "automated_disposition_notice": "This deterministic review aid does not determine whether a claim is true, legally sufficient, or filing ready.",
             "claim_history": claim.get("history", []),
         }
 
-    def review_claim(self, claim_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def review_claim(self, claim_id: str, payload: dict[str, Any], *, records=None) -> dict[str, Any]:
         with self._lock:
             state = self._load_state()
             claim = dict(state.get("claims", {}).get(claim_id) or {})
@@ -1254,13 +1573,20 @@ class EvidenceReviewStore:
             reviewer_status = _safe_text(payload.get("reviewer_status") or payload.get("decision") or "review_required", limit=80)
             if reviewer_status not in _CLAIM_REVIEW_STATUSES:
                 raise ValueError("claim_reviewer_status_invalid")
+            if records is not None and self._claim_view(claim, self._records(records)[0])["stale"]:
+                raise ValueError("claim_source_changed")
+            claim["revision"] = _next_revision(claim, payload, "claim")
             claim["reviewer_status"] = reviewer_status
             claim["reviewer_notes"] = _safe_text(payload.get("reviewer_notes") or payload.get("notes") or "", limit=2000)
             claim["history"] = list(claim.get("history") or []) + [{
                 "reviewed_at": _utc_now(),
+                "revision": claim["revision"],
+                "updated_by": _actor(payload),
+                "previous_status": before["reviewer_status"],
                 "reviewer_status": claim["reviewer_status"],
                 "reviewer_notes": claim["reviewer_notes"],
             }]
+            claim["claim_history"] = claim["history"]
             state.setdefault("claims", {})[claim_id] = claim
             state.setdefault("claims_history", {})[claim_id] = list(claim["history"])
             history = _history_entry(action="review", entity_type="claim", entity_id=claim_id, before=before, after=claim, summary="Claim reviewer decision recorded.")
@@ -1269,15 +1595,30 @@ class EvidenceReviewStore:
             self._save_state(state)
             return {"status": "pass", "claim": claim, "review_required": True}
 
-    def get_claim(self, claim_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _claim_view(claim, rows):
+        stale = rows is not None and claim.get("source_generation") != _record_digest(
+            _selected_rows(rows, claim.get("scope_ids") or claim["selected_record_ids"]))
+        return {**claim, "revision": claim.get("revision", 1), "stale": stale,
+                "effective_reviewer_status": "review_required" if stale else claim["reviewer_status"]}
+
+    def list_claims(self, *, records=None) -> dict[str, Any]:
+        with self._lock:
+            state = self._load_state()
+            rows = self._records(records)[0] if records is not None else None
+            return {"status": "pass", "claims": [self._claim_view(c, rows) for c in state["claims"].values()],
+                    "review_required": True}
+
+    def get_claim(self, claim_id: str, *, records=None) -> dict[str, Any]:
         with self._lock:
             state = self._load_state()
             claim = dict(state.get("claims", {}).get(claim_id) or {})
             if not claim:
                 raise KeyError("claim_not_found")
-            return {"status": "pass", "claim": claim, "history": list(state.get("claims_history", {}).get(claim_id) or []), "review_required": True}
+            rows = self._records(records)[0] if records is not None else None
+            return {"status": "pass", "claim": self._claim_view(claim, rows), "history": list(state.get("claims_history", {}).get(claim_id) or []), "review_required": True}
 
-    def get_claim_source_card(self, claim_id: str, card_kind: str, card_index: int) -> dict[str, Any]:
+    def get_claim_source_card(self, claim_id: str, card_kind: str, card_index: int, *, records=None) -> dict[str, Any]:
         with self._lock:
             state = self._load_state()
             claim = dict(state.get("claims", {}).get(claim_id) or {})
@@ -1293,6 +1634,9 @@ class EvidenceReviewStore:
             source_hash = _safe_text(card.get("source_hash") or "", limit=64).lower()
             if not record_id or not source_hash:
                 raise ValueError("claim_source_card_unbound")
+            if records is not None:
+                rows = self._records(records)[0]
+                card["stale"] = self._claim_view(claim, rows)["stale"]
             return {
                 "status": "pass",
                 "claim_id": claim_id,
@@ -1314,6 +1658,46 @@ class EvidenceReviewStore:
             {"source_record_id": source_record_id, "source_hash": source_hash}, records
         )
 
+    def _set_attachment_scope(self, item, payload, records):
+        rows, _ = self._records(records)
+        raw_selection = payload.get("selected_record_ids")
+        scope_ids = sorted(set(raw_selection if raw_selection is not None else item.get("scope_ids", [])))
+        scope = _selected_rows(rows, scope_ids)
+        by_id = {r["evidence_id"]: r for r in scope}
+        if set(scope_ids) - set(by_id) or item["source_record_id"] not in by_id:
+            raise ValueError("source_record_not_found_in_active_matter")
+        if _stale(item, by_id):
+            raise ValueError("attachment_source_changed")
+        coverage = _scope_coverage(rows, scope)
+        state = payload.get("coverage_state") or item["coverage_state"]
+        linked_id = _safe_text(payload.get("linked_record_id"), limit=120)
+        if state == "located" and not linked_id:
+            raise ValueError("located_attachment_record_required")
+        if linked_id and state != "located":
+            raise ValueError("attachment_location_state_required")
+        if linked_id == item["source_record_id"]:
+            raise ValueError("attachment_self_link_invalid")
+        if linked_id and linked_id not in by_id:
+            raise ValueError("source_record_not_found_in_active_matter")
+        if linked_id and linked_id == item.get("linked_record_id") and _stale(item, by_id, "linked_"):
+            raise ValueError("attachment_source_changed")
+        if state == "absent_in_selected_scope":
+            if not coverage["search_complete_in_selected_text"]:
+                raise ValueError("attachment_search_incomplete")
+            if item.get("source_generation") and item["source_generation"] != coverage["source_generation"]:
+                raise ValueError("attachment_source_changed")
+            if not _safe_text(payload.get("reviewer_notes")):
+                raise ValueError("attachment_search_notes_required")
+        linked = self._attachment_binding(linked_id, payload.get("linked_source_hash") or "", records) if linked_id else {}
+        item.update(
+            coverage_state=state, scope_ids=scope_ids, selected_record_ids=sorted(by_id),
+            source_generation=coverage["source_generation"], linked_record_id=linked_id,
+            linked_source_hash=linked.get("source_hash", ""), linked_source_block=linked.get("source_block", {}),
+            linked_source_text_sha256=linked.get("source_text_sha256", ""),
+            reviewer_name=_actor(payload), reviewer_notes=_safe_text(payload.get("reviewer_notes"), limit=2000),
+        )
+        return rows
+
     def create_attachment_coverage(
         self, payload: dict[str, Any], *, records: Iterable[dict[str, Any]]
     ) -> dict[str, Any]:
@@ -1329,6 +1713,7 @@ class EvidenceReviewStore:
             coverage = dict(state.get("attachment_coverage") or {})
             if attachment_id in coverage:
                 raise ValueError("attachment_coverage_id_exists")
+            records = list(records)
             binding = self._attachment_binding(
                 _safe_text(payload.get("source_record_id") or "", limit=120),
                 _safe_text(payload.get("source_hash") or "", limit=64),
@@ -1336,23 +1721,23 @@ class EvidenceReviewStore:
             )
             if not binding.get("source_record_id"):
                 raise ValueError("attachment_source_record_required")
-            linked_record_id = _safe_text(payload.get("linked_record_id") or "", limit=120)
-            if linked_record_id:
-                linked = self._attachment_binding(linked_record_id, "", records)
-                if not linked.get("source_record_id"):
-                    raise ValueError("attachment_linked_record_required")
             item = {
                 "attachment_id": attachment_id,
                 "attachment_label": attachment_label,
                 "coverage_state": coverage_state,
                 "coverage_scope": "selected_active_matter_records_only",
                 **binding,
-                "linked_record_id": linked_record_id,
+                "revision": 1,
                 "reviewer_status": "review_required",
                 "reviewer_notes": "",
                 "history": [],
                 "review_required": True,
             }
+            rows = self._set_attachment_scope(item, payload, records)
+            refs = _attachment_references([row for row in rows if row["evidence_id"] == binding["source_record_id"]])
+            match = next((ref for ref in refs if ref["attachment_label"].casefold() == attachment_label.casefold()), None)
+            if match:
+                item.update(source_block=match["source_span"], exact_source_span=match["exact_source_span"])
             entry = _history_entry(
                 action="create",
                 entity_type="attachment_coverage",
@@ -1368,7 +1753,7 @@ class EvidenceReviewStore:
             state.setdefault("review_history", []).append(entry)
             self._append_history_log(entry)
             self._save_state(state)
-            return {"status": "pass", "attachment": item, "review_required": True}
+            return {"status": "pass", "attachment": _attachment_view(item, rows), "review_required": True}
 
     def review_attachment_coverage(
         self, attachment_id: str, payload: dict[str, Any], *, records: Iterable[dict[str, Any]]
@@ -1383,13 +1768,8 @@ class EvidenceReviewStore:
             coverage_state = _safe_text(payload.get("coverage_state") or item.get("coverage_state") or "not_yet_reviewed", limit=80)
             if coverage_state not in _ATTACHMENT_COVERAGE_STATES:
                 raise ValueError("attachment_coverage_state_invalid")
-            linked_record_id = _safe_text(payload.get("linked_record_id") or item.get("linked_record_id") or "", limit=120)
-            if coverage_state == "located" and not linked_record_id:
-                raise ValueError("located_attachment_record_required")
-            if linked_record_id:
-                self._attachment_binding(linked_record_id, "", records)
-            item["coverage_state"] = coverage_state
-            item["linked_record_id"] = linked_record_id
+            item["revision"] = _next_revision(item, payload, "attachment")
+            rows = self._set_attachment_scope(item, payload, list(records))
             item["reviewer_status"] = "review_required"
             item["reviewer_notes"] = _safe_text(payload.get("reviewer_notes") or payload.get("notes") or "", limit=2000)
             entry = _history_entry(
@@ -1400,6 +1780,11 @@ class EvidenceReviewStore:
                 after=item,
                 summary="Attachment coverage state reviewed; no completeness or legal conclusion inferred.",
             )
+            entry.update(revision=item["revision"], updated_by=_actor(payload),
+                         previous={k: before.get(k) for k in ("coverage_state", "linked_record_id", "linked_source_hash",
+                                    "selected_record_ids", "source_generation", "reviewer_notes")},
+                         coverage_state=coverage_state, linked_record_id=item["linked_record_id"],
+                         linked_source_hash=item["linked_source_hash"], reviewer_notes=item["reviewer_notes"])
             item["history"] = list(item.get("history") or []) + [entry]
             coverage[attachment_id] = item
             state["attachment_coverage"] = coverage
@@ -1407,30 +1792,40 @@ class EvidenceReviewStore:
             state.setdefault("review_history", []).append(entry)
             self._append_history_log(entry)
             self._save_state(state)
-            return {"status": "pass", "attachment": item, "review_required": True}
+            return {"status": "pass", "attachment": _attachment_view(item, rows), "review_required": True}
 
-    def attachment_coverage(self, attachment_id: str = "") -> dict[str, Any]:
+    def attachment_coverage(self, attachment_id: str = "", *, records=None, selected_record_ids=None) -> dict[str, Any]:
         with self._lock:
             state = self._load_state()
             coverage = dict(state.get("attachment_coverage") or {})
+            all_rows = self._records(records)[0] if records is not None else None
+            scope = _selected_rows(all_rows or [], selected_record_ids or [])
+            if selected_record_ids and set(selected_record_ids) - {r["evidence_id"] for r in scope}:
+                raise ValueError("source_record_not_found_in_active_matter")
             if attachment_id:
                 item = dict(coverage.get(attachment_id) or {})
                 if not item:
                     raise KeyError("attachment_coverage_not_found")
                 return {
                     "status": "pass",
-                    "attachment": item,
+                    "attachment": _attachment_view(item, all_rows, selected_record_ids),
                     "history": list(state.get("attachment_coverage_history", {}).get(attachment_id) or []),
                     "review_required": True,
                 }
-            rows = sorted(coverage.values(), key=lambda row: str(row.get("attachment_id") or ""))
+            ids = {r["evidence_id"] for r in scope}
+            rows = [_attachment_view(item, all_rows, selected_record_ids)
+                    for key, item in sorted(coverage.items()) if not selected_record_ids or item["source_record_id"] in ids]
+            references = list(_attachment_references(scope))
             states = {name: 0 for name in sorted(_ATTACHMENT_COVERAGE_STATES)}
             for row in rows:
-                value = str(row.get("coverage_state") or "not_yet_reviewed")
+                value = str(row.get("effective_coverage_state") or row["coverage_state"])
                 states[value] = states.get(value, 0) + 1
             return {
                 "status": "pass",
                 "attachments": rows,
+                "coverage": _scope_coverage(all_rows or [], scope),
+                "references": references[:100],
+                "omitted_reference_count": max(0, len(references) - 100),
                 "state_counts": states,
                 "notice": "An absent-in-scope item is not a finding that an attachment does not exist elsewhere.",
                 "review_required": True,
@@ -2079,12 +2474,18 @@ class EvidenceReviewStore:
         with self._lock:
             state = self._load_state()
             timeline = dict(state.get("timeline") or self._default_state()["timeline"])
-            rows, warnings = self._records(records, selected_record_ids)
             selected = {str(item).strip() for item in (selected_record_ids or []) if str(item).strip()}
-            selected_rows = rows if not selected else [row for row in rows if row["evidence_id"] in selected or row["duplicate_group"] in selected]
+            rows, warnings = self._records(records)
+            selected_rows = _selected_rows(rows, selected)
             selected_ids = {row["evidence_id"] for row in selected_rows}
+            if selected - selected_ids:
+                raise ValueError("source_record_not_found_in_active_matter")
             all_ids = {row["evidence_id"] for row in rows}
             excluded = sorted(all_ids - selected_ids)
+            measured = _scope_coverage(rows, selected_rows)
+            if timeline.get("coverage", {}).get("source_generation") != measured["source_generation"]:
+                warnings.append("timeline_selection_or_generation_changed")
+                timeline = self._default_state()["timeline"]
             dated_records = []
             undated_records = []
             source_type_counts: dict[str, int] = {}
@@ -2098,7 +2499,8 @@ class EvidenceReviewStore:
                 "schema_version": "evidence_coverage_response_v1",
                 "matter_id": state.get("matter_id") or self.case_root.name,
                 "records_total": len(rows),
-                "searchable_records": len(selected_rows),
+                **measured,
+                "searchable_records": sum(bool(r["text"]) for r in selected_rows),
                 "selected_record_ids": sorted(selected_ids),
                 "excluded_records": excluded,
                 "records_by_date": timeline.get("records_by_date", {}),
@@ -2110,7 +2512,8 @@ class EvidenceReviewStore:
                 "source_type_counts": source_type_counts,
                 "duplicate_concentration": timeline.get("duplicate_groups", []),
                 "near_duplicate_candidates": timeline.get("near_duplicate_candidates", []),
-                "parser_ocr_failures": timeline.get("parser_ocr_failures", []),
+                "parser_ocr_failures": [{"record_id": r["evidence_id"], "parser_status": r["parser_status"],
+                                         "ocr_status": r["ocr_status"]} for r in selected_rows if r["incomplete"]],
                 "coverage_notes": [
                     "An empty date range does not prove nothing happened.",
                     "Coverage reflects selected indexed records only.",
@@ -2128,7 +2531,7 @@ class EvidenceReviewStore:
             dimensions = {
                 "record_inventory": {"observed": coverage["searchable_records"], "blocker": "no_searchable_records" if not coverage["searchable_records"] else ""},
                 "date_review": {"observed": len(coverage["records_by_date"]), "blocker": "undated_records_need_review" if coverage["undated_records"] else ""},
-                "source_integrity": {"observed": coverage["searchable_records"] - len(coverage["parser_ocr_failures"]), "blocker": "parser_or_ocr_review_required" if coverage["parser_ocr_failures"] else ""},
+                "source_integrity": {"observed": coverage["processed_records"], "blocker": "parser_or_ocr_review_required" if not coverage["search_complete_in_selected_text"] else ""},
                 "missing_record_review": {"observed": len(state.get("missing_records") or {}), "blocker": "missing_record_items_open" if state.get("missing_records") else ""},
                 "issue_proof_review": {"observed": len(state.get("issue_proof_matrix") or {}), "blocker": "issue_proof_items_need_human_review" if state.get("issue_proof_matrix") else ""},
             }
@@ -2146,6 +2549,7 @@ class EvidenceReviewStore:
                 item_id = raw.get("item_id") or _safe_id("miss", time.time_ns(), raw.get("expected_record_description"))
                 item = {
                     "item_id": item_id,
+                    "selected_record_ids": sorted(set(payload.get("selected_record_ids") or [])),
                     "origin_type": _safe_text(raw.get("origin_type") or "user", limit=40),
                     "expected_record_description": _safe_text(raw.get("expected_record_description") or "", limit=400),
                     "relevant_date_range": raw.get("relevant_date_range") or {},
@@ -2274,31 +2678,133 @@ class EvidenceReviewStore:
             self._save_state(state)
             return {"status": "pass", "event": event, "history": list(state.get("ledger_history", {}).get(event_id) or []), "review_required": True}
 
+    @staticmethod
+    def _work_product_digest(state: dict[str, Any]) -> str:
+        # Deliberately exclude exports, activity log and wall clock. A new receipt
+        # must not invalidate the review it attests to.
+        timeline = state.get("timeline") or {}
+        return _sha({
+            "timeline_fingerprint": timeline.get("fingerprint"),
+            "events": timeline.get("events", []),
+            **{key: state.get(key, {}) for key in ("claims", "attachment_coverage", "missing_records", "ledger")},
+        })
+
+    def work_product_digest(self) -> str:
+        with self._lock:
+            return self._work_product_digest(self._load_state())
+
+    def _export_status(self, export_id: str, records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+        state = self._load_state()
+        artifact = state["exports"].get(export_id)
+        if not artifact:
+            raise KeyError("evidence_export_not_found")
+        rows, _ = self._records(records, artifact.get("selected_record_ids"))
+        stale = artifact.get("review_generation") != self._work_product_digest(state)
+        stale = stale or artifact.get("source_generation") != _record_digest(rows)
+        return {"status": "pass", "artifact": artifact, "stale": stale, "review_required": True}
+
+    def export_status(self, export_id: str, *, records: Iterable[dict[str, Any]]) -> dict[str, Any]:
+        with self._lock:
+            return self._export_status(export_id, records)
+
+    def read_export(
+        self, export_id: str, *, records: Iterable[dict[str, Any]]
+    ) -> tuple[bytes, str, str]:
+        """Verify one immutable export against the current active-matter generation."""
+        with self._lock:
+            result = self._export_status(export_id, records)
+            if result["stale"]:
+                raise ValueError("evidence_export_source_changed")
+            artifact = result["artifact"]
+            kind, fmt = artifact.get("export_kind"), artifact.get("format")
+            folder = self.root / "exports"
+            if (kind not in _SUPPORTED_EXPORT_KINDS or fmt not in _SUPPORTED_EXPORT_FORMATS
+                    or not re.fullmatch(rf"{kind}-[a-f0-9]{{24}}", export_id)
+                    or folder.resolve() != folder):
+                raise ValueError("evidence_export_integrity_failed")
+            try:
+                data = read_bounded_regular_file(folder / f"{export_id}.{fmt}", max_bytes=128 * 1024 * 1024)
+                receipt = json.loads(read_bounded_regular_file(
+                    folder / f"{export_id}-receipt.json", max_bytes=16 * 1024 * 1024
+                ))
+                digest = receipt.pop("receipt_sha256")
+                if (digest != artifact["receipt_sha256"] or digest != _sha(receipt)
+                        or _sha(data) != artifact["artifact_sha256"]
+                        or any(artifact[key] != receipt[key] for key in (
+                            "source_generation", "review_generation", "artifact_relative_path",
+                            "artifact_sha256", "export_kind", "format", "review_required",
+                        ))):
+                    raise ValueError("receipt_mismatch")
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                raise ValueError("evidence_export_integrity_failed") from exc
+            return data, artifact["media_type"], f"review-required-{kind}.{fmt}"
+
     def export_work_product(
         self,
         *,
         export_kind: str,
         format_name: str,
         selected_record_ids: Iterable[str] | None = None,
+        records: Iterable[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             if export_kind not in _SUPPORTED_EXPORT_KINDS:
                 raise ValueError("unsupported_export_kind")
+            self._require_live()
             format_name = format_name.lower().strip()
             if format_name not in _SUPPORTED_EXPORT_FORMATS:
                 raise ValueError("unsupported_export_format")
             state = self._load_state()
             timeline = dict(state.get("timeline") or self._default_state()["timeline"])
-            records, _warnings = self._records(selected_record_ids or [], selected_record_ids)
+            generation = self._work_product_digest(state)
+            live_state = state
+            selected = sorted(set(selected_record_ids or []))
+            all_rows = self._records(records)[0] if records is not None else None
+            rows = _selected_rows(all_rows or [], selected)
+            by_id = {r["evidence_id"]: r for r in rows}
+            if all_rows is not None and set(selected) - set(by_id):
+                raise ValueError("source_record_not_found_in_active_matter")
+            allowed = set(by_id) if all_rows is not None else set(selected)
+            if selected:
+                # Filter a projection only. Index refresh changes conflict lists in place.
+                state = dict(live_state)
+                timeline["coverage"] = dict(timeline.get("coverage", {}))
+                timeline["events"] = [deepcopy(e) for e in timeline["events"] if e["source_record_id"] in allowed]
+                _index_timeline(timeline)
+                state["timeline"] = timeline
+                state["claims"] = {k: c for k, c in state["claims"].items() if set(c["selected_record_ids"]) <= allowed}
+                state["attachment_coverage"] = {k: item for k, item in state["attachment_coverage"].items()
+                                               if item["source_record_id"] in allowed and
+                                               (not item.get("linked_record_id") or item["linked_record_id"] in allowed)
+                                               and (item["coverage_state"] != "absent_in_selected_scope"
+                                                    or set(item.get("selected_record_ids", [])) <= allowed)}
+                state["missing_records"] = {k: item for k, item in state["missing_records"].items()
+                                            if item.get("selected_record_ids") and set(item["selected_record_ids"]) <= allowed}
+                state["ledger"] = {k: event for k, event in state["ledger"].items()
+                                   if event.get("operative_order_record") in allowed}
+                state["ledger_history"] = {k: v for k, v in state["ledger_history"].items() if k in state["ledger"]}
+            if all_rows is not None and export_kind in {"chronology", "contradiction"}:
+                if any(_stale(e, by_id) for e in timeline["events"]):
+                    raise ValueError("event_source_changed")
+            if export_kind == "claim-evidence" and any(self._claim_view(c, all_rows)["stale"] for c in state["claims"].values()):
+                raise ValueError("claim_source_changed")
+            if export_kind == "missing-record-checklist" and any(
+                _attachment_view(item, all_rows)["stale"] for item in state["attachment_coverage"].values()
+            ):
+                raise ValueError("attachment_source_changed")
             export_dir = self.root / "exports"
             export_dir.mkdir(parents=True, exist_ok=True)
+            if export_dir.resolve() != export_dir:
+                raise ValueError("evidence_export_directory_invalid")
             export_payload = {
                 "review_required": True,
                 "matter_id": state.get("matter_id") or self.case_root.name,
                 "export_kind": export_kind,
                 "format": format_name,
                 "generated_at": _utc_now(),
-                "selected_record_ids": list(selected_record_ids or []),
+                "selected_record_ids": selected,
+                "review_generation": generation,
+                "source_generation": _record_digest(rows),
                 "timeline_build_id": timeline.get("build_id"),
                 "unresolved_items": {
                     "claims": [claim_id for claim_id, claim in (state.get("claims") or {}).items() if str(claim.get("reviewer_status") or "review_required") != "resolved"],
@@ -2309,23 +2815,29 @@ class EvidenceReviewStore:
                     "claims": sum(len(claim.get("history") or []) for claim in (state.get("claims") or {}).values()),
                     "ledger": sum(len(rows) for rows in (state.get("ledger_history") or {}).values()),
                 },
-                "source_ids": sorted(timeline.get("selected_record_ids") or []),
-                "source_hashes": [],
+                "source_ids": sorted(by_id) if all_rows is not None else selected,
+                "source_hashes": sorted({row["source_hash"] for row in rows if row["source_hash"]}),
             }
+            if export_kind == "missing-record-checklist":
+                export_payload["attachments"] = [{k: item.get(k) for k in (
+                    "attachment_id", "attachment_label", "coverage_state", "coverage_scope", "source_record_id",
+                    "source_hash", "source_block", "linked_record_id", "linked_source_hash", "linked_source_block",
+                    "source_generation", "revision", "review_required",
+                )} for item in state["attachment_coverage"].values()]
             export_text = self._render_export_text(export_kind, state, export_payload)
-            body_hash = _sha(export_text)
+            body_hash = _sha([export_payload, export_text, time.time_ns()])
             safe_name = f"{export_kind}-{body_hash[:24]}"
             if format_name == "json":
                 path = export_dir / f"{safe_name}.json"
-                path.write_text(json.dumps({**export_payload, "payload": export_text}, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8", newline="\n")
+                atomic_write_bytes(path, json.dumps({**export_payload, "payload": export_text}, indent=2, sort_keys=True, ensure_ascii=False).encode())
                 media_type = "application/json"
             elif format_name == "md":
                 path = export_dir / f"{safe_name}.md"
-                path.write_text(export_text, encoding="utf-8", newline="\n")
+                atomic_write_bytes(path, export_text.encode())
                 media_type = "text/markdown"
             elif format_name == "txt":
                 path = export_dir / f"{safe_name}.txt"
-                path.write_text(export_text, encoding="utf-8", newline="\n")
+                atomic_write_bytes(path, export_text.encode())
                 media_type = "text/plain"
             else:
                 path = export_dir / f"{safe_name}.docx"
@@ -2337,20 +2849,25 @@ class EvidenceReviewStore:
                 "format": format_name,
                 "generated_at": _utc_now(),
                 "matter_id": state.get("matter_id") or self.case_root.name,
-                "selected_record_ids": list(selected_record_ids or []),
+                "selected_record_ids": selected,
+                "source_generation": export_payload["source_generation"],
+                "review_generation": generation,
                 "source_ids": export_payload["source_ids"],
                 "source_hashes": export_payload["source_hashes"],
                 "unresolved_items": export_payload["unresolved_items"],
                 "correction_history_summary": export_payload["correction_history_summary"],
                 "review_required": True,
-                "artifact_sha256": _sha(path.read_bytes() if path.exists() else export_text),
+                "artifact_sha256": _sha(read_bounded_regular_file(path, max_bytes=128 * 1024 * 1024)),
                 "artifact_relative_path": path.relative_to(self.case_root).as_posix(),
             }
             receipt["receipt_sha256"] = _sha(receipt)
             receipt_path = export_dir / f"{safe_name}-receipt.json"
-            receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True, ensure_ascii=False), encoding="utf-8", newline="\n")
+            atomic_write_bytes(receipt_path, json.dumps(receipt, indent=2, sort_keys=True, ensure_ascii=False).encode())
             export_row = {
                 "export_id": safe_name,
+                "source_generation": export_payload["source_generation"],
+                "review_generation": generation,
+                "selected_record_ids": selected,
                 "export_kind": export_kind,
                 "format": format_name,
                 "artifact_relative_path": path.relative_to(self.case_root).as_posix(),
@@ -2361,6 +2878,7 @@ class EvidenceReviewStore:
                 "generated_at": receipt["generated_at"],
                 "review_required": True,
             }
+            state = live_state
             state.setdefault("exports", {})[safe_name] = export_row
             history = _history_entry(action="export", entity_type="export", entity_id=safe_name, before=None, after=export_row, summary=f"Evidence export generated in {format_name} format.")
             state.setdefault("review_history", []).append(history)
@@ -2384,11 +2902,24 @@ class EvidenceReviewStore:
         if export_kind == "chronology":
             lines.append("Timeline")
             for event in timeline.get("events") or []:
-                lines.append(f"- {event.get('event_id')} | {event.get('date_value')} | {event.get('event_label')} | {event.get('source_record_id')}")
+                lines.append(f"- {event['event_id']} | {event['date_value']} | {event['date_precision']} | "
+                             f"{event['date_type']} | {event['classification']} | {event['event_label']} | "
+                             f"{event['source_record_id']} | {event['source_hash']} | revision {event.get('revision', 1)}")
+                if event.get("date_precision") == "range":
+                    lines.append(f"  Date range: {event['date_range']['start']} to {event['date_range']['end']}")
+                if event.get("pending_correction"):
+                    lines.append("  Proposed correction pending; only the committed value is shown.")
         elif export_kind == "claim-evidence":
             lines.append("Claims")
             for claim in claims:
-                lines.append(f"- {claim.get('claim_id')} | {claim.get('statement')} | status: {claim.get('reviewer_status')}")
+                lines.append(f"- {claim['claim_id']} | {claim['statement']} | status: {claim['reviewer_status']} | "
+                             f"revision {claim.get('revision', 1)} | reviewer notes: {claim.get('reviewer_notes', '')}")
+                lines.append("  Candidate relationships only; no fact or legal conclusion established.")
+                for kind in sorted(_CLAIM_CARD_KINDS):
+                    for card in claim.get(kind, []):
+                        span = card["source_span"]
+                        lines.append(f"  {kind}: {card['record_id']} | {card['source_hash']} | "
+                                     f"indexed text {span['span_start']}:{span['span_end']}")
         elif export_kind == "contradiction":
             lines.append("Contradiction review")
             for event in timeline.get("conflicts") or []:
@@ -2397,6 +2928,11 @@ class EvidenceReviewStore:
             lines.append("Missing records")
             for item in missing_records:
                 lines.append(f"- {item.get('item_id')} | {item.get('expected_record_description')} | origin: {item.get('origin_type')}")
+            lines.append("Attachment review — selected scope only. Absence here does not establish absence elsewhere.")
+            for item in export_payload["attachments"]:
+                lines.append(f"- {item['attachment_id']} | {item['attachment_label']} | {item['coverage_state']} | "
+                             f"reference: {item['source_record_id']} {item['source_hash']} | "
+                             f"linked: {item['linked_record_id']} {item['linked_source_hash']} | revision {item['revision']}")
         elif export_kind == "enforcement-ledger":
             lines.append("Enforcement ledger")
             for row in ledger:

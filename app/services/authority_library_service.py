@@ -20,6 +20,7 @@ from legal.production.authority_product import AuthorityProductPublisher, Author
 from legal.production.source_update_engine import SourceUpdateEngine
 from legal.authority_store.authority_layer import ParsedAuthorityIndexBuilder
 from legal.retrieval.index_builder import RetrievalIndexBuilder
+from legal.security.durable_io import atomic_write_bytes, exclusive_file_lock, read_bounded_regular_file
 from app.services.authority_product_service import AuthorityProductService
 
 
@@ -147,19 +148,7 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.is_symlink():
         raise ValueError("authority control record may not be a symlink")
-    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    try:
-        with temporary.open("x", encoding="utf-8", newline="\n") as handle:
-            json.dump(payload, handle, indent=2, sort_keys=True, ensure_ascii=False)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        try:
-            temporary.unlink()
-        except FileNotFoundError:
-            pass
+    atomic_write_bytes(path, (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode())
 
 
 def _source_class_group(source_class: str) -> str:
@@ -236,6 +225,7 @@ class _FixtureFetcher:
             content_type=content_type,
             status_code=200,
             final_url=target.url,
+            fetch_metadata={"fixture_mode": True, "fixture_name": fixture_name},
         )
 
 
@@ -774,7 +764,7 @@ class AuthorityLibraryService:
                 "blockers": sorted(set(["active_authority_build_unverified", *list(admission.blockers or [])])),
                 "review_required": True,
             }
-        row = self._find_source_row(root, source_id)
+        row = self._find_source_row(root, source_id, build_id=admission.build_id)
         if row is None:
             return {"status": "not_found", "source_id": source_id, "review_required": True}
         present = self._present_source_row(row, root)
@@ -782,7 +772,7 @@ class AuthorityLibraryService:
         return {
             "status": "pass",
             "source_id": source_id,
-            "build_id": self._active_build_id(root),
+            "build_id": admission.build_id,
             "source_card": present,
             "source_text": source_text or None,
             "source_span": row.get("source_span") or {},
@@ -803,18 +793,24 @@ class AuthorityLibraryService:
                 "blockers": sorted(set(["active_authority_build_unverified", *list(admission.blockers or [])])),
                 "review_required": True,
             }
-        row = self._find_source_row(root, source_id)
+        row = self._find_source_row(root, source_id, build_id=admission.build_id)
         if row is None:
             return {"status": "not_found", "review_required": True}
         text = str(row.get("text") or row.get("body") or row.get("instructions") or "")
         span = row.get("source_span") if isinstance(row.get("source_span"), dict) else {}
         start = int(start_offset if start_offset is not None else span.get("start_offset", 0) or 0)
         end = int(end_offset if end_offset is not None else span.get("end_offset", min(len(text), start + 400)) or min(len(text), start + 400))
+        if (start_offset is None) != (end_offset is None) or (
+            start_offset is not None and not 0 <= start < end <= len(text)
+        ):
+            return {"status": "blocked", "build_id": admission.build_id,
+                    "blockers": ["source_span_offsets_invalid"], "review_required": True}
         start = max(0, min(start, len(text)))
         end = max(start, min(end, len(text)))
         return {
             "status": "pass",
-            "source_id": row.get("source_id"),
+            "build_id": admission.build_id,
+            "source_id": source_id,
             "source_span": {"start_offset": start, "end_offset": end},
             "preview": text[start:end],
             "source_text": text[:12_000],
@@ -890,6 +886,15 @@ class AuthorityLibraryService:
     def activate_build(self, build_id: str, *, operation: str = "activate") -> dict[str, Any]:
         """Atomically activate an already staged and verified authority build."""
         root = self._require_data_root()
+        if operation not in {"activate", "rollback"}:
+            return {"status": "blocked", "blockers": ["authority_activation_operation_invalid"], "review_required": True}
+        product_root = root / "authority_product"
+        if product_root.is_symlink():
+            return {"status": "blocked", "blockers": ["authority_product_root_symlinked"], "review_required": True}
+        with exclusive_file_lock(product_root / ".activation.lock"):
+            return self._activate_locked(root, build_id, operation)
+
+    def _activate_locked(self, root: Path, build_id: str, operation: str) -> dict[str, Any]:
         manifest, blockers = self._verified_build_manifest(root, build_id)
         if manifest is None:
             return {"status": "blocked", "build_id": str(build_id or ""), "blockers": blockers, "review_required": True}
@@ -987,9 +992,6 @@ class AuthorityLibraryService:
         if max_targets is not None:
             targets = targets[: max(0, int(max_targets))]
         job = AuthorityUpdateJob(job_id=uuid.uuid4().hex)
-        with self._lock:
-            self._jobs[job.job_id] = job
-            self._active_job_id = job.job_id
         if dry_run:
             job.status = "completed"
             job.started_at = _utc_now()
@@ -1004,37 +1006,92 @@ class AuthorityLibraryService:
             }
             return job.as_dict()
 
+        cls = type(self)
+        with self._lock:
+            active = self._jobs.get(cls._active_job_id)
+            if active and not active.finished_at:
+                return {
+                    "status": "blocked", "blockers": ["authority_update_already_running"],
+                    "review_required": True,
+                }
+            self._jobs[job.job_id] = job
+            cls._active_job_id = job.job_id
+
         def _run() -> None:
             job.status = "running"
             job.started_at = _utc_now()
             try:
                 fetcher = self._build_fetcher(targets, fixture_mode=fixture_mode, allow_live=allow_live, force_refresh=force_refresh)
-                ingestor = OfficialAuthorityIngestor(fetcher=fetcher, snapshot_base_dir=root / "official_authority_store" / "snapshots")
-                ingested = ingestor.ingest_all(targets, continue_on_error=True)
+                store = root / "official_authority_store"
+                manifest_path = store / "source_manifest.json"
+                prior_bytes = read_bounded_regular_file(manifest_path, max_bytes=64 * 1024 * 1024) if manifest_path.exists() else None
+                prior_rows = json.loads(prior_bytes) if prior_bytes is not None else []
+                if not isinstance(prior_rows, list) or any(
+                    not isinstance(row, dict) or not isinstance(row.get("source_id"), str) or not row["source_id"].strip()
+                    for row in prior_rows
+                ):
+                    raise ValueError("authority_manifest_invalid")
+                existing = {row["source_id"]: row for row in prior_rows}
+                if len(existing) != len(prior_rows):
+                    raise ValueError("authority_manifest_duplicate_source")
+                ingestor = OfficialAuthorityIngestor(fetcher=fetcher, snapshot_base_dir=store / "snapshots")
+                pending = [
+                    target for target in targets
+                    if force_refresh or not ingestor.can_reuse(
+                        target, existing.get(ingestor.source_id_for_target(target), {}), fixture_mode=fixture_mode
+                    )
+                ]
+                ingested = ingestor.ingest_all(pending, continue_on_error=True)
                 if job.cancel_requested:
                     job.status = "canceled"
                     job.message = "Update canceled before publication."
                     return
-                snapshot_manifest_path = ingestor.write_manifest([item.to_dict() for item in ingested])
-                # The ingestor keeps its working manifest beside snapshots, but
-                # every downstream authority gate reads the canonical external
-                # store location.  Promote the completed manifest atomically so
-                # an interrupted update cannot leave mixed generations behind.
-                manifest_path = root / "official_authority_store" / "source_manifest.json"
-                _atomic_write_json(manifest_path, _load_json(snapshot_manifest_path))
                 failed_path = ingestor.write_failure_report()
-                update_report = SourceUpdateEngine(data_root=root).run(write_report=True)
-                parsed_report = ParsedAuthorityStoreBuilder(data_root=root).build()
-                ParsedAuthorityIndexBuilder(data_root=root).build(write=True)
-                retrieval_report = RetrievalIndexBuilder(data_root=root, repo_root=self.repo_root).build()
-                publication = AuthorityProductPublisher(data_root=root, repo_root=self.repo_root).publish(product_version="authority-library", activate=False)
-                verification = AuthorityProductVerifier(data_root=root, repo_root=self.repo_root).verify(build_id=publication.build_id)
-                staged = publication.status == "pass" and verification.status == "pass" and not ingestor.failed
+                if (not targets or ingestor.failed or len(ingested) != len(pending)
+                        or any(item.source_record.parser_status not in {"parsed", "snapshot_only"} for item in ingested)):
+                    job.status = "failed"
+                    job.message = "Authority refresh incomplete. The prior manifest and active build remain available."
+                    job.result = {
+                        "status": "partial",
+                        "blockers": ["authority_refresh_incomplete"],
+                        "target_count": len(targets),
+                        "ingested_count": len(ingested),
+                        "failed_count": len(ingestor.failed),
+                        "failed_sources_path": _mask_path(failed_path),
+                        "activation_performed": False,
+                        "review_required": True,
+                    }
+                    return
+                # A scoped refresh must retain the other previously admitted
+                # rows. Compare again under the CLI's lock before replacing.
+                existing.update({item.source_record.source_id: item.to_dict() for item in ingested})
+                staged = False
+                with exclusive_file_lock(store / ".manifest.lock"):
+                    current = read_bounded_regular_file(manifest_path, max_bytes=64 * 1024 * 1024) if manifest_path.exists() else None
+                    if current != prior_bytes:
+                        raise ValueError("authority_manifest_changed_during_refresh")
+                    snapshot_manifest_path = ingestor.write_manifest(list(existing.values()))
+                    try:
+                        _atomic_write_json(manifest_path, _load_json(snapshot_manifest_path))
+                        update_report = SourceUpdateEngine(data_root=root).run(write_report=True)
+                        parsed_report = ParsedAuthorityStoreBuilder(data_root=root).build()
+                        ParsedAuthorityIndexBuilder(data_root=root).build(write=True)
+                        retrieval_report = RetrievalIndexBuilder(data_root=root, repo_root=self.repo_root).build()
+                        publication = AuthorityProductPublisher(data_root=root, repo_root=self.repo_root).publish(
+                            product_version="authority-library", activate=False
+                        )
+                        verification = AuthorityProductVerifier(data_root=root, repo_root=self.repo_root).verify(build_id=publication.build_id)
+                        staged = (publication.status == "pass" and verification.status == "pass"
+                                  and parsed_report.status == "pass" and not job.cancel_requested)
+                    finally:
+                        if not staged and prior_bytes is not None:
+                            atomic_write_bytes(manifest_path, prior_bytes)
                 build_diff = self.compare_builds(str(publication.build_id or "")) if staged else {}
                 job.result = {
                     "status": "staged" if staged else "partial",
                     "build_id": publication.build_id,
                     "target_count": len(targets),
+                    "reused_count": len(targets) - len(pending),
                     "ingested_count": len(ingested),
                     "failed_count": len(ingestor.failed),
                     "manifest_path": _mask_path(manifest_path),
@@ -1058,7 +1115,8 @@ class AuthorityLibraryService:
             finally:
                 job.finished_at = _utc_now()
                 with self._lock:
-                    self._active_job_id = ""
+                    if cls._active_job_id == job.job_id:
+                        cls._active_job_id = ""
 
         thread = threading.Thread(target=_run, name=f"authority-update-{job.job_id}", daemon=True)
         thread.start()
@@ -1137,8 +1195,12 @@ class AuthorityLibraryService:
                 cards.append(row)
         return cards
 
-    def _find_source_row(self, root: Path, source_id: str) -> dict[str, Any] | None:
-        for row in self._source_rows(root):
+    def _find_source_row(self, root: Path, source_id: str, *, build_id: str) -> dict[str, Any] | None:
+        product = AuthorityProductService(data_root=root)
+        active = product._active_product(verify_all=True)
+        if active.build_id != build_id:
+            raise ValueError("authority_source_changed_or_unavailable")
+        for row in product._iter_active_parsed_rows(active):
             if source_id in {
                 str(row.get("source_id") or ""),
                 str(row.get("record_id") or ""),

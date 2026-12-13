@@ -11,8 +11,9 @@ from corpus_builder_support import REPO_ROOT, assert_root_launchers_exist
 from maine_family_law_llm.case_corpus_builder import bootstrap_repository
 
 
-def test_root_launchers_and_portable_distribution_exist() -> None:
-    assets = bootstrap_repository(REPO_ROOT)
+def test_root_launchers_and_portable_distribution_exist(tmp_path) -> None:
+    assets = bootstrap_repository(tmp_path)
+    assert_root_launchers_exist(tmp_path)
     assert_root_launchers_exist(REPO_ROOT)
     portable_root = Path(assets["portable_root"])
     assert (portable_root / "START_MAINE_FAMILY_LAW_LLM.cmd").exists()
@@ -54,7 +55,6 @@ def test_corpus_build_wizard_renders_nontechnical_source_guide_buttons() -> None
 
 
 def test_nontechnical_docs_cover_common_email_and_phone_sources() -> None:
-    bootstrap_repository(REPO_ROOT)
     doc_names = [
         "README_FOR_NONTECHNICAL_USERS.html",
         "HOW_TO_ADD_YOUR_CORPUS.html",

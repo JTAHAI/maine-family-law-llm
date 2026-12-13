@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -40,6 +41,49 @@ def _safe_version(package: str) -> str:
         return "not_installed"
 
 
+def _text_spans(text: str, provenance: list) -> list[tuple[int, int, dict]]:
+    """Docling can join multiple PDF pages into a single TextItem."""
+    if not provenance:
+        return [(0, len(text), {})]  # e.g. native DOCX without fixed pagination
+    cursor = 0
+    spans = []
+    for location in provenance:
+        if not isinstance(location, dict):
+            raise ValueError("invalid_docling_provenance")
+        span = location.get("charspan")
+        if len(provenance) == 1 and not span:
+            return [(0, len(text), location)]
+        if (not isinstance(span, (tuple, list)) or len(span) != 2
+                or not all(type(n) is int for n in span)
+                or not (cursor <= span[0] < span[1] <= len(text))
+                or text[cursor:span[0]].strip()):
+            raise ValueError("invalid_docling_provenance")
+        spans.append((span[0], span[1], location))
+        cursor = span[1]
+    if text[cursor:].strip():
+        raise ValueError("incomplete_docling_provenance")
+    return spans
+
+
+def _frozen_docling(path: Path) -> dict[str, Any]:
+    # Windowed bootloaders have no console. Libraries used for model loading
+    # still expect functional progress streams. Never log the document there.
+    with contextlib.ExitStack() as stack:
+        for stream, redirect in ((sys.stderr, contextlib.redirect_stderr),
+                                 (sys.stdout, contextlib.redirect_stdout)):
+            if stream is None:
+                sink = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+                stack.enter_context(redirect(sink))
+        try:
+            # Resolve the native runtime once, before any optional plugin can
+            # swallow an initialization failure and start a second import.
+            __import__("torch")
+        except Exception as exc:
+            return {"status": "unavailable", "adapter": "docling", "review_required": True,
+                    "error": f"torch_initialization:{type(exc).__name__}: {exc}"[:500]}
+        return _docling(path)
+
+
 def _docling(path: Path) -> dict[str, Any]:
     try:
         from docling.datamodel.base_models import InputFormat
@@ -52,7 +96,14 @@ def _docling(path: Path) -> dict[str, Any]:
         artifacts_path = str(os.environ.get("DOCLING_ARTIFACTS_PATH") or "").strip()
         format_options = None
         if artifacts_path:
-            pipeline_options = PdfPipelineOptions(artifacts_path=Path(artifacts_path))
+            from docling.datamodel.pipeline_options import RapidOcrOptions
+            from legal.document_intelligence.offline_ocr import rapid_paths
+
+            models = Path(artifacts_path)
+            pipeline_options = PdfPipelineOptions(
+                artifacts_path=models,
+                ocr_options=RapidOcrOptions(backend="onnxruntime", lang=["en"], **rapid_paths(models)),
+            )
             format_options = {InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)}
         converter = DocumentConverter(format_options=format_options) if format_options else DocumentConverter()
         result = converter.convert(str(path))
@@ -62,29 +113,29 @@ def _docling(path: Path) -> dict[str, Any]:
         blocks: list[dict[str, Any]] = []
         texts = raw.get("texts") if isinstance(raw, dict) else None
         if isinstance(texts, list):
-            for index, item in enumerate(texts[:MAX_OUTPUT_BLOCKS], start=1):
+            for item in texts[:MAX_OUTPUT_BLOCKS]:
                 if not isinstance(item, dict):
                     continue
-                text = str(item.get("text") or "")[:20_000]
+                text = str(item.get("text") or "")
                 if not text.strip():
                     continue
-                prov = item.get("prov") if isinstance(item.get("prov"), list) else []
-                page = 0
-                bbox = None
-                if prov and isinstance(prov[0], dict):
-                    page = int(prov[0].get("page_no") or 0)
-                    raw_bbox = prov[0].get("bbox")
-                    if isinstance(raw_bbox, dict):
-                        bbox = [float(raw_bbox.get(k) or 0.0) for k in ("l", "t", "r", "b")]
-                blocks.append({
-                    "block_id": f"docling_{index:06d}",
-                    "kind": str(item.get("label") or "text"),
-                    "text": text,
-                    "page_number": page,
-                    "order": index,
-                    "bbox": bbox,
-                    "metadata": {"extractor": "docling"},
-                })
+                for start, end, location in _text_spans(text, item.get("prov") or []):
+                    if len(blocks) >= MAX_OUTPUT_BLOCKS or end - start > 20_000:
+                        raise ValueError("docling_output_limit")
+                    page = int(location.get("page_no") or 0)
+                    if path.suffix.lower() == ".pdf" and page < 1:
+                        raise ValueError("missing_docling_page_provenance")
+                    box = location.get("bbox")
+                    order = len(blocks) + 1
+                    blocks.append({
+                        "block_id": f"docling_{order:06d}", "kind": str(item.get("label") or "text"),
+                        "text": text[start:end], "page_number": page, "order": order,
+                        "bbox": [float(box.get(k) or 0.0) for k in ("l", "t", "r", "b")] if isinstance(box, dict) else None,
+                        "metadata": {"extractor": "docling", "source_item": item.get("self_ref"),
+                                     "item_charspan": [start, end]},
+                    })
+        if not blocks and path.suffix.lower() == ".pdf":
+            raise ValueError("missing_docling_page_provenance")
         if not blocks and markdown:
             for index, paragraph in enumerate((part.strip() for part in markdown.split("\n\n") if part.strip()), start=1):
                 blocks.append({
@@ -111,6 +162,22 @@ def _docling(path: Path) -> dict[str, Any]:
 
 
 def _presidio(path: Path) -> dict[str, Any]:
+    # This worker runs one spaCy pipeline in its own process. Thinc and
+    # Presidio otherwise import the optional torch stack to probe GPU support,
+    # even for the CPU-only en_core_web_lg model. Keep those native libraries
+    # out of this process, without changing the Docling or inference workers.
+    absent = [name for name in ("torch", "transformers") if name not in sys.modules]
+    try:
+        for name in absent:
+            sys.modules[name] = None
+        return _presidio_cpu(path)
+    finally:
+        for name in absent:
+            if sys.modules.get(name) is None:
+                sys.modules.pop(name, None)
+
+
+def _presidio_cpu(path: Path) -> dict[str, Any]:
     try:
         import tldextract
 
@@ -123,7 +190,8 @@ def _presidio(path: Path) -> dict[str, Any]:
     except Exception as exc:
         return {"status": "unavailable", "adapter": "presidio", "error": f"{exc.__class__.__name__}: {exc}"[:500]}
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")[:MAX_OUTPUT_CHARS]
+        # Apply findings to the exact text passed in, including CRLF characters.
+        text = path.read_bytes().decode("utf-8", errors="replace")[:MAX_OUTPUT_CHARS]
         nlp_configuration = {
             "nlp_engine_name": "spacy",
             "models": [{"lang_code": "en", "model_name": "en_core_web_lg"}],
@@ -163,12 +231,16 @@ def main(argv: list[str] | None = None) -> int:
         from .pdf_preview import render_worker
 
         return _write(render_worker(Path(args.input)), args.output)
-    path = Path(args.input).resolve()
+    path = Path(args.input)
     if path.is_symlink() or not path.is_file():
         return _write({"status": "blocked", "error": "input_not_regular_file"}, args.output)
+    path = path.resolve(strict=True)
     if path.stat().st_size > MAX_INPUT_BYTES:
         return _write({"status": "blocked", "error": "input_size_limit"}, args.output)
-    return _write(_docling(path) if args.adapter == "docling" else _presidio(path), args.output)
+    if args.adapter == "docling":
+        worker = _frozen_docling if getattr(sys, "frozen", False) else _docling
+        return _write(worker(path), args.output)
+    return _write(_presidio(path), args.output)
 
 
 if __name__ == "__main__":
