@@ -228,48 +228,15 @@ if ((Convert-ToPackageVersion $frozenSmoke.application_version) -ne $PackageVers
 & $storePython -B $hygiene snapshot --root $runtimeRoot --output $tracePath --checkpoint after_frozen_runtime_smoke --command "test-store-runtime.ps1 frozen runtime smoke" --parent-command "build-msix.ps1"
 $inventoryPath = Join-Path $evidenceRoot "bundled-engine-inventory.json"
 & $storePython -B (Join-Path $RepoRoot "scripts\generate_bundled_engine_inventory.py") --runtime-root $runtimeRoot --output $inventoryPath --feature-tier $FeatureTier
-if (-not (Test-Path -LiteralPath $inventoryPath)) {
-  $inventoryFallbackScriptPath = Join-Path $evidenceRoot "generate-bundled-engine-inventory-fallback.py"
-  $inventoryFallback = @'
-from datetime import UTC, datetime
-from pathlib import Path
-import json
-import os
-import sys
-sys.path.insert(0, r'__REPO_ROOT__')
-from scripts.generate_bundled_engine_inventory import build_inventory
-runtime_root = Path(r'__RUNTIME_ROOT__')
-output_path = Path(r'__OUTPUT_PATH__')
-feature_tier = "__FEATURE_TIER__"
-inventory = build_inventory(runtime_root, feature_tier=feature_tier)
-payload = {
-    "schema_version": "bundled_engine_inventory_v1",
-    "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-    "runtime_root": str(runtime_root),
-    "package_count": len(inventory),
-    "packages": inventory,
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $inventoryPath -PathType Leaf)) {
+  throw "Bundled engine inventory generation failed. Do not seal this runtime."
 }
-failures = []
-for row in inventory:
-    if row["runtime_import_check"]["status"] != "pass":
-        failures.append(f"{row['package_name']}: import check failed")
-    if row["offline_functional_smoke_result"]["status"] != "pass":
-        failures.append(f"{row['package_name']}: smoke check failed")
-    if feature_tier == "full" and not row["binary_model_files"] and row["package_name"] in {"en-core-web-lg", "docling", "ocrmypdf"}:
-        failures.append(f"{row['package_name']}: required bundled files not found")
-payload["status"] = "pass" if not failures else "fail"
-payload["failures"] = failures
-payload["feature_tier"] = feature_tier
-output_path.parent.mkdir(parents=True, exist_ok=True)
-output_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-'@
-  $inventoryFallback = $inventoryFallback.Replace('__REPO_ROOT__', $RepoRoot).Replace('__RUNTIME_ROOT__', $runtimeRoot).Replace('__OUTPUT_PATH__', $inventoryPath).Replace('__FEATURE_TIER__', $FeatureTier)
-  Set-Content -LiteralPath $inventoryFallbackScriptPath -Value $inventoryFallback -Encoding UTF8
-  & $storePython -B $inventoryFallbackScriptPath
+$inventory = Get-Content -LiteralPath $inventoryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($inventory.status -cne "pass" -or $inventory.feature_tier -cne $FeatureTier -or
+    $inventory.runtime_root -ne $runtimeRoot -or $inventory.package_count -lt 1 -or
+    $inventory.package_count -ne @($inventory.packages).Count -or @($inventory.failures).Count -ne 0) {
+  throw "Bundled engine inventory is incomplete, failed or belongs to another candidate."
 }
-if (-not (Test-Path -LiteralPath $inventoryPath)) { throw "Bundled engine inventory generation failed." }
-& $storePython -B -c "import json, pathlib, sys; data=json.loads(pathlib.Path(r'$inventoryPath').read_text(encoding='utf-8')); sys.exit(0 if data.get('status') == 'pass' else 2)"
-if ($LASTEXITCODE -ne 0) { throw "Bundled engine inventory reported a failing status." }
 & $storePython -B $hygiene snapshot --root $runtimeRoot --output $tracePath --checkpoint after_bundled_engine_inventory --command "generate_bundled_engine_inventory.py" --parent-command "build-msix.ps1"
 $probePath = Join-Path $evidenceRoot "runtime-dependency-probe.json"
 & $storePython -B -c "import importlib, json, sys; sys.dont_write_bytecode=True; names=['fastapi','uvicorn','httpx','pypdf','pypdfium2']; print(json.dumps({'status':'pass','imports':{n:bool(importlib.import_module(n)) for n in names}}))" | Set-Content -LiteralPath $probePath -Encoding UTF8
@@ -329,7 +296,6 @@ Move-Item -LiteralPath $shortMsixPath -Destination $msixPath -ErrorAction Stop
 if ($LASTEXITCODE -ne 0) { throw "Delivered MSIX archive did not match the sealed payload." }
 
 $privateAudit = Get-Content -LiteralPath (Join-Path $evidenceRoot "private-data-audit.json") -Raw | ConvertFrom-Json
-$inventory = Get-Content -LiteralPath $inventoryPath -Raw | ConvertFrom-Json
 $summary = @("MSIX build: PASS", "MSIX path: $msixPath", "Package identity: $IdentityName", "Package version: $PackageVersion", "Package SHA-256: $(Get-Sha256Hex $msixPath)", "Private-data audit: $($privateAudit.status)", "Bundled engine inventory: $($inventory.status)", "Sealed payload audit: pass", "WACK: not_run") -join "`r`n"
 Set-Content -LiteralPath (Join-Path $evidenceRoot "test-summary.txt") -Value $summary -Encoding UTF8
 if ($certificateCerPath) { Set-Content -LiteralPath (Join-Path $msixRoot "dev-certificate-path.txt") -Value $certificateCerPath -Encoding UTF8 }

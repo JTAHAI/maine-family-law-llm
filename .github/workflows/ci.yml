@@ -172,5 +172,6 @@ jobs:
           name: regression-${{ matrix.os }}-${{ github.sha }}
           path: |
             dist/ci/regression/*.log
+            dist/ci/regression/*.args
             dist/ci/regression/*.json
             dist/ci/regression/*.xml

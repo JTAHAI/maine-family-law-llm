@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from pypdf import PdfWriter
+from pypdf import PdfReader
 
 
 @dataclass(frozen=True)
@@ -191,21 +191,32 @@ def _measure_import(module_name: str) -> tuple[bool, int, str]:
         )
 
 
+_PAGE_TEXT = "FICTIONAL REVIEW RECORD"
+
+
 def _write_minimal_pdf(path: Path) -> None:
-    writer = PdfWriter()
-    writer.add_blank_page(width=612, height=792)
-    with path.open("wb") as handle:
-        writer.write(handle)
+    from fpdf import FPDF
+
+    pdf = FPDF(unit="pt", format="letter")
+    pdf.add_page()
+    pdf.set_font("Helvetica", size=24)
+    pdf.text(60, 96, _PAGE_TEXT)
+    pdf.output(str(path))
 
 
 def _smoke_presidio_stack(runtime_root: Path) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="mfl-presidio-frozen-") as temporary:
         sample = Path(temporary) / "sample.txt"
-        sample.write_text(
-            "John Smith lives at 11 Main Street in Portland, Maine. Email john.smith@example.com.",
-            encoding="utf-8",
-        )
+        email = "fictional.review@example.com"
+        text = f"FICTIONAL TEST. Contact: {email} for review."
+        sample.write_text(text, encoding="utf-8")
         result = _run_frozen_document_worker(runtime_root, "presidio", sample, timeout=240)
+    findings = result.get("findings")
+    if (not isinstance(findings, list) or result.get("finding_count") != len(findings)
+            or not any(isinstance(f, dict) and f.get("entity_type") == "EMAIL_ADDRESS"
+                       and f.get("recognizer") == "presidio" and f.get("start") == text.index(email)
+                       and f.get("end") == text.index(email) + len(email) for f in findings)):
+        raise RuntimeError("Frozen Presidio did not locate the exact fictional email.")
     return {
         "status": "pass",
         "findings": int(result.get("finding_count") or 0),
@@ -218,6 +229,11 @@ def _smoke_docling(runtime_root: Path) -> dict[str, Any]:
         sample_pdf = Path(temporary) / "sample.pdf"
         _write_minimal_pdf(sample_pdf)
         result = _run_frozen_document_worker(runtime_root, "docling", sample_pdf, timeout=480)
+        blocks = result.get("blocks")
+        if (not isinstance(blocks, list) or result.get("block_count") != len(blocks)
+                or not any(isinstance(b, dict) and b.get("page_number") == 1
+                           and str(b.get("text", "")).strip() == _PAGE_TEXT for b in blocks)):
+            raise RuntimeError("Frozen Docling did not return the exact text on page 1.")
         return {
             "status": "pass",
             "blocks": int(result.get("block_count") or 0),
@@ -268,18 +284,19 @@ def _run_frozen_document_worker(
         timeout=timeout,
         env=env,
     )
-    if not output_path.is_file():
+    if not output_path.is_file() or output_path.is_symlink():
         raise RuntimeError(
             f"Frozen {adapter} worker did not create a result (exit {completed.returncode})."
         )
     payload = json.loads(output_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict) or payload.get("status") != "pass":
+    if (completed.returncode != 0 or not isinstance(payload, dict) or payload.get("status") != "pass"
+            or payload.get("adapter") != adapter or payload.get("review_required") is not True):
         detail = (
             str(payload.get("error") or payload.get("status") or "invalid_result")
             if isinstance(payload, dict)
             else "invalid_result"
         )
-        raise RuntimeError(f"Frozen {adapter} worker failed: {detail[:500]}")
+        raise RuntimeError(f"Frozen {adapter} worker failed (exit {completed.returncode}): {detail[:500]}")
     return payload
 
 
@@ -344,6 +361,9 @@ def _smoke_ocr_stack(runtime_root: Path) -> dict[str, Any]:
                 raise RuntimeError(f"ocrmypdf exited with code {exit_code}")
             if not output_pdf.is_file() or output_pdf.stat().st_size == 0:
                 raise RuntimeError("ocrmypdf did not create an output PDF")
+            pages = PdfReader(output_pdf).pages
+            if len(pages) != 1 or _PAGE_TEXT not in " ".join(pages[0].extract_text().split()):
+                raise RuntimeError("OCR output is missing the searchable fictional text.")
     finally:
         os.environ.clear()
         os.environ.update(previous)

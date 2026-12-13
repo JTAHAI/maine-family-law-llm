@@ -34,7 +34,7 @@ api = [
   "httpx>=0.28.1,<1",
   "python-multipart>=0.0.20,<0.1",
 ]
-dev = ["pytest>=9,<10", "ruff>=0.14.14,<1", "httpx>=0.28.1,<1", "pip-audit==2.10.1"]
+dev = ["pytest>=9,<10", "ruff>=0.14.14,<1", "httpx>=0.28.1,<1", "pip-audit==2.10.1", "fpdf2>=2.8.0,<3"]
 document-intelligence = [
   "docling==2.158.0",
   "rapidocr==3.9.2",
