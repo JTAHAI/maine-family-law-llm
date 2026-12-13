@@ -23,7 +23,11 @@ peft>=0.14,<1
 psutil>=6,<8
 accelerate>=1.0,<2
 safetensors>=0.4,<1
-docling>=2.114.0,<3
+# These readers resolve together on the required Pillow 13 build.
+docling==2.158.0
+docling-core==2.110.0
+docling-parse==7.29.1
+docling-ibm-models==4.0.5
 presidio-analyzer>=2.2.363,<3
 ocrmypdf>=17.8.1,<18
 spacy>=3.8.0,<4

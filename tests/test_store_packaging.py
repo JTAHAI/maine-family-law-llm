@@ -236,6 +236,14 @@ def test_store_essential_dependencies_keep_required_runtime_without_full_tier() 
     for package in ("torch", "python-dateutil", "peft", "docling", "ocrmypdf"):
         assert package not in tiers["essential"]
     assert {"peft", "docling", "ocrmypdf"} <= tiers["build"].keys()
+    # The older Docling readers reject Pillow 13. Keep the tested wheels
+    # together so an offline or incremental install cannot retain them.
+    for name, version in {
+        "docling": "2.158.0", "docling-parse": "7.29.1",
+        "docling-core": "2.110.0", "docling-ibm-models": "4.0.5",
+        "pillow": "13.0.0",
+    }.items():
+        assert tiers["build"][name] == f"=={version}"
 
 
 def test_asset_generator_builds_required_pngs(tmp_path) -> None:
