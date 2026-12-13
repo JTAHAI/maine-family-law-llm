@@ -59,8 +59,9 @@ ENGINE_DEFINITIONS: tuple[EngineDefinition, ...] = (
         package_name="docling",
         module_name="docling",
         smoke_group="docling",
-        required_paths=("store/docling/models",),
-        path_markers=("docling",),
+        required_paths=("store/docling/models", "_internal/latex2mathml/unimathsymbols.txt",
+                        "_internal/rapidocr/config.yaml", "_internal/rapidocr/default_models.yaml"),
+        path_markers=("docling", "latex2mathml", "rapidocr", "onnxruntime"),
     ),
     EngineDefinition(
         package_name="ocrmypdf",

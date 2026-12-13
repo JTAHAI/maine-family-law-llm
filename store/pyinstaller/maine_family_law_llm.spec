@@ -228,8 +228,10 @@ if FULL_DOCUMENT_INTELLIGENCE:
     datas += copy_metadata("en-core-web-lg")
     # OCRmyPDF loads fallback fonts and its ICC profile as package resources.
     # Module/metadata collection alone omits them and breaks searchable PDFs.
-    for package_name in ("presidio_analyzer", "tldextract", "docling", "docling_core", "docling_ibm_models", "rapidocr", "docling_parse", "ocrmypdf"):
+    # Docling Core imports the math symbol table even for plain text documents.
+    for package_name in ("presidio_analyzer", "tldextract", "docling", "docling_core", "latex2mathml", "docling_ibm_models", "rapidocr", "docling_parse", "ocrmypdf"):
         datas += collect_data_files(package_name)
+    datas += copy_metadata("latex2mathml")
 # ``docx`` is the import package; the installed distribution whose metadata
 # must accompany the frozen runtime is named ``python-docx``.
 for package_name in ("fastapi", "uvicorn", "httpx", "python-multipart", "pypdf", "pypdfium2", "cryptography", "python-docx", "docx-editor", "tzdata"):

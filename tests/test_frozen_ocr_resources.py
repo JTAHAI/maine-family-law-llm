@@ -22,12 +22,21 @@ def inventory_module():
     return module
 
 
+def test_frozen_docling_requires_its_symbol_table(tmp_path):
+    inventory = inventory_module()
+    docling = next(d for d in inventory.ENGINE_DEFINITIONS if d.package_name == "docling")
+    (tmp_path / "store/docling/models").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="unimathsymbols"):
+        inventory._ensure_required_paths(tmp_path, docling.required_paths)
+
+
 def test_full_spec_collects_ocr_resources_and_license_notices():
     tree = ast.parse((ROOT / "store/pyinstaller/maine_family_law_llm.spec").read_text())
     collection_loops = [node for node in ast.walk(tree) if isinstance(node, ast.For)
                         and any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                                 and call.func.id == "collect_data_files" for call in ast.walk(node))]
     assert any("ocrmypdf" in ast.literal_eval(node.iter) for node in collection_loops)
+    assert any("latex2mathml" in ast.literal_eval(node.iter) for node in collection_loops)
     source = (ROOT / "store/pyinstaller/maine_family_law_llm.spec").read_text()
     for filename in ("NotoSans-OFL-1.1.md", "OCRmyPDF-sRGB-Zlib.md"):
         assert filename in source
