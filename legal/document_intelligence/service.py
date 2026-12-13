@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .baseline import extract_baseline_blocks
+from .offline_ocr import rapid_paths
 from .contracts import AdapterStatus
 from .privacy import deterministic_privacy_review, merge_privacy_findings
 from legal.security.secure_temp import SecureTempBroker
@@ -129,15 +130,15 @@ def _bundled_presidio_model_available() -> bool:
 
 def _bundled_docling_artifacts_available(path: Path) -> bool:
     # Empty folders left by an interrupted provisioning run are not a model.
-    layout, tables, rapid = (path / name for name in DOCLING_REQUIRED_MODEL_DIRS)
+    layout, tables, _ = (path / name for name in DOCLING_REQUIRED_MODEL_DIRS)
     files = [layout / "config.json", layout / "preprocessor_config.json", layout / "model.safetensors"]
     table = tables / "model_artifacts/tableformer/accurate"
     files.extend([table / "tm_config.json", table / "tableformer_accurate.safetensors"])
     try:
-        return (all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in files)
-                and all(any(p.is_file() and p.stat().st_size > 0 for p in rapid.glob(f"onnx/*/{kind}/*.onnx"))
-                        for kind in ("det", "rec")))
-    except OSError:
+        return (_module_available("onnxruntime") and _module_available("rapidocr")
+                and all(p.is_file() and not p.is_symlink() and p.stat().st_size > 0 for p in files)
+                and bool(rapid_paths(path)))
+    except (OSError, ValueError, RuntimeError):
         return False
 
 

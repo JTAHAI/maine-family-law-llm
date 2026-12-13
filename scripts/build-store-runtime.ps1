@@ -318,6 +318,16 @@ if ($FeatureTier -eq "full") {
     throw "Docling model root cannot be a link."
   }
   foreach ($requiredModel in $requiredDoclingModels) {
+    if ((Split-Path $requiredModel -Leaf) -eq "RapidOcr") {
+      # The cache may also contain obsolete backends and unneeded visualization
+      # resources. Ship only the three weights used by our offline worker.
+      $rapidFiles = @(& $venvPython -B -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from legal.document_intelligence.offline_ocr import rapid_paths; print(*rapid_paths(Path(sys.argv[2])).values(), sep=chr(10))" $RepoRoot $doclingModelsSourceRoot)
+      if ($LASTEXITCODE -ne 0 -or $rapidFiles.Count -ne 3) { throw "Pinned RapidOCR models unavailable." }
+      $rapidDest = Join-Path $doclingModelsRuntimeRoot "RapidOcr"
+      New-Item -ItemType Directory -Path $rapidDest -Force | Out-Null
+      foreach ($modelPath in $rapidFiles) { Copy-Item -LiteralPath $modelPath -Destination $rapidDest }
+      continue
+    }
     Copy-DoclingTree $requiredModel (Join-Path $doclingModelsRuntimeRoot (Split-Path $requiredModel -Leaf))
   }
   & $venvPython -B -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); from legal.document_intelligence.service import _bundled_docling_artifacts_available; sys.exit(0 if _bundled_docling_artifacts_available(Path(sys.argv[2])) else 1)" $RepoRoot $doclingModelsRuntimeRoot

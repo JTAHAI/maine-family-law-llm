@@ -24,6 +24,25 @@ from maine_family_law_llm import api
 from maine_family_law_llm.local_workbench_ui import read_workbench_asset, render_local_workbench_html
 
 
+@pytest.mark.parametrize("flat", [True, False])
+def test_docling_requires_matching_offline_ocr_set(tmp_path, flat, monkeypatch):
+    from legal.document_intelligence import offline_ocr as assets
+
+    root = tmp_path / "RapidOcr"
+    expected = {}
+    for option, (relative, _) in assets.MODELS.items():
+        path = root / (Path(relative).name if flat else relative)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(option.encode())
+        monkeypatch.setitem(assets.MODELS, option, (relative, hashlib.sha256(option.encode()).hexdigest()))
+        expected[option] = str(path)
+    assert set(expected) == {"det_model_path", "cls_model_path", "rec_model_path"}
+    assert assets.rapid_paths(tmp_path) == expected
+    Path(expected["cls_model_path"]).write_bytes(b"other model")
+    with pytest.raises(ValueError, match="offline_ocr"):
+        assets.rapid_paths(tmp_path)
+
+
 def test_docling_multispan_uses_page_ranges_or_refuses_ambiguous_mapping():
     from legal.document_intelligence.worker import _text_spans
 

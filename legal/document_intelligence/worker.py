@@ -76,7 +76,14 @@ def _docling(path: Path) -> dict[str, Any]:
         artifacts_path = str(os.environ.get("DOCLING_ARTIFACTS_PATH") or "").strip()
         format_options = None
         if artifacts_path:
-            pipeline_options = PdfPipelineOptions(artifacts_path=Path(artifacts_path))
+            from docling.datamodel.pipeline_options import RapidOcrOptions
+            from legal.document_intelligence.offline_ocr import rapid_paths
+
+            models = Path(artifacts_path)
+            pipeline_options = PdfPipelineOptions(
+                artifacts_path=models,
+                ocr_options=RapidOcrOptions(backend="onnxruntime", lang=["en"], **rapid_paths(models)),
+            )
             format_options = {InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)}
         converter = DocumentConverter(format_options=format_options) if format_options else DocumentConverter()
         result = converter.convert(str(path))

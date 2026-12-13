@@ -241,6 +241,7 @@ def test_store_essential_dependencies_keep_required_runtime_without_full_tier() 
     for name, version in {
         "docling": "2.158.0", "docling-parse": "7.29.1",
         "docling-core": "2.110.0", "docling-ibm-models": "4.0.5",
+        "rapidocr": "3.9.2", "onnxruntime": "1.32.0",
         "pillow": "13.0.0",
     }.items():
         assert tiers["build"][name] == f"=={version}"

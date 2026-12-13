@@ -28,6 +28,8 @@ docling==2.158.0
 docling-core==2.110.0
 docling-parse==7.29.1
 docling-ibm-models==4.0.5
+rapidocr==3.9.2
+onnxruntime==1.32.0
 presidio-analyzer>=2.2.363,<3
 ocrmypdf>=17.8.1,<18
 spacy>=3.8.0,<4

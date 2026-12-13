@@ -17,7 +17,7 @@ if FEATURE_TIER not in {"essential", "full"}:
 FULL_DOCUMENT_INTELLIGENCE = FEATURE_TIER == "full"
 if FULL_DOCUMENT_INTELLIGENCE:
     required = ("docling", "docling_parse", "docling_ibm_models", "rapidocr",
-                "presidio_analyzer", "spacy", "en_core_web_lg", "ocrmypdf", "pikepdf")
+                "presidio_analyzer", "spacy", "en_core_web_lg", "ocrmypdf", "pikepdf", "onnxruntime")
     missing = [name for name in required if importlib.util.find_spec(name) is None]
     if missing:
         raise ValueError("Missing full-tier offline dependencies: " + ", ".join(missing))
@@ -235,7 +235,7 @@ if FULL_DOCUMENT_INTELLIGENCE:
 for package_name in ("fastapi", "uvicorn", "httpx", "python-multipart", "pypdf", "pypdfium2", "cryptography", "python-docx", "docx-editor", "tzdata"):
     datas += copy_metadata(package_name)
 if FULL_DOCUMENT_INTELLIGENCE:
-    for package_name in ("docling", "docling-slim", "docling-core", "docling-ibm-models", "docling-parse", "rapidocr", "presidio-analyzer", "tldextract", "ocrmypdf", "spacy", "sqlite-vec", "qdrant-client", "pikepdf", "fpdf2", "uharfbuzz"):
+    for package_name in ("docling", "docling-slim", "docling-core", "docling-ibm-models", "docling-parse", "rapidocr", "onnxruntime", "presidio-analyzer", "tldextract", "ocrmypdf", "spacy", "sqlite-vec", "qdrant-client", "pikepdf", "fpdf2", "uharfbuzz"):
         datas += copy_metadata(package_name)
     # FAST INTERCHANGE can use an independently admitted external pack or an
     # optional release-validated built-in pair. These packages provide the
@@ -264,7 +264,7 @@ hiddenimports += [
     "legal.release.ga_release",
 ]
 if FULL_DOCUMENT_INTELLIGENCE:
-    hiddenimports.append("en_core_web_lg")
+    hiddenimports.extend(["en_core_web_lg", "onnxruntime"])
 # The canonical ``src/maine_family_law_llm`` tree is deliberately bundled as
 # source data above. The repository-root package is only a runtime shim that
 # points at that tree; asking PyInstaller to collect submodules from the shim
