@@ -505,7 +505,14 @@ def build_inventory(runtime_root: Path, *, feature_tier: str | None = None) -> l
         if definition.smoke_group not in smoke_results:
             smoke_handler = SMOKE_HANDLERS[definition.smoke_group]
             started = time.perf_counter()
-            result = smoke_handler(runtime_root)
+            try:
+                result = smoke_handler(runtime_root)
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError, ImportError) as exc:
+                # A worker result never overrides a failed process exit. Retain
+                # every independent failure in this build, with no retry or
+                # second freeze just to discover the next failed engine.
+                print(f"Engine probe failed ({definition.smoke_group}): {str(exc)[:500]}", flush=True)
+                result = {"status": "fail", "error": type(exc).__name__}
             result["duration_ms"] = round((time.perf_counter() - started) * 1000)
             smoke_results[definition.smoke_group] = result
         smoke = smoke_results[definition.smoke_group]

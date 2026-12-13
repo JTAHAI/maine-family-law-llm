@@ -59,6 +59,24 @@ def test_windowless_docling_initializes_torch_once_before_conversion(tmp_path, m
     assert sys.stdout is None and sys.stderr is None
 
 
+def test_privacy_cpu_worker_blocks_optional_native_stacks_only_in_scope(tmp_path, monkeypatch):
+    from legal.document_intelligence import worker
+
+    for name in ("torch", "transformers"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    def analyze(path):
+        for name in ("torch", "transformers"):
+            with pytest.raises(ModuleNotFoundError):
+                __import__(name)
+        raise RuntimeError("fictional error")
+
+    monkeypatch.setattr(worker, "_presidio_cpu", analyze)
+    with pytest.raises(RuntimeError, match="fictional error"):
+        worker._presidio(tmp_path)
+    assert "torch" not in sys.modules and "transformers" not in sys.modules
+
+
 def test_full_spec_collects_ocr_resources_and_license_notices():
     tree = ast.parse((ROOT / "store/pyinstaller/maine_family_law_llm.spec").read_text())
     collection_loops = [node for node in ast.walk(tree) if isinstance(node, ast.For)

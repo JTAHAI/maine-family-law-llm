@@ -162,6 +162,22 @@ def _docling(path: Path) -> dict[str, Any]:
 
 
 def _presidio(path: Path) -> dict[str, Any]:
+    # This worker runs one spaCy pipeline in its own process. Thinc and
+    # Presidio otherwise import the optional torch stack to probe GPU support,
+    # even for the CPU-only en_core_web_lg model. Keep those native libraries
+    # out of this process, without changing the Docling or inference workers.
+    absent = [name for name in ("torch", "transformers") if name not in sys.modules]
+    try:
+        for name in absent:
+            sys.modules[name] = None
+        return _presidio_cpu(path)
+    finally:
+        for name in absent:
+            if sys.modules.get(name) is None:
+                sys.modules.pop(name, None)
+
+
+def _presidio_cpu(path: Path) -> dict[str, Any]:
     try:
         import tldextract
 

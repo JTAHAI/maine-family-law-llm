@@ -79,3 +79,37 @@ def test_frozen_worker_cannot_return_success_after_failed_exit(monkeypatch, tmp_
     monkeypatch.setattr(module.subprocess, "run", worker)
     with pytest.raises(RuntimeError, match="exit"):
         module._run_frozen_document_worker(tmp_path, "docling", tmp_path / "input.pdf", timeout=5)
+
+
+def test_failed_worker_blocks_release_without_losing_other_engine_results(tmp_path, monkeypatch):
+    import json
+
+    m = _module()
+    output = tmp_path / "inventory.json"
+    monkeypatch.setattr(m, "ENGINE_DEFINITIONS", (
+        m.EngineDefinition("json", "json", "privacy"),
+        m.EngineDefinition("pathlib", "pathlib", "document"),
+    ))
+    monkeypatch.setattr(m, "_native_whisper_inventory", lambda root: {
+        "package_name": "native", "binary_model_files": [], "runtime_import_check": {"status": "pass"},
+        "offline_functional_smoke_result": {"status": "pass"},
+    })
+    calls = []
+
+    def privacy(root):
+        calls.append("privacy")
+        raise RuntimeError("failed native exit")
+
+    def document(root):
+        calls.append("document")
+        return {"status": "pass"}
+
+    monkeypatch.setattr(m, "SMOKE_HANDLERS", {"privacy": privacy, "document": document})
+    monkeypatch.setattr(sys, "argv", ["inventory", "--runtime-root", str(tmp_path),
+                                     "--feature-tier", "full", "--output", str(output)])
+    with pytest.raises(SystemExit) as blocked:
+        m.main()
+    assert blocked.value.code == 2 and calls == ["privacy", "document"]
+    receipt = json.loads(output.read_text(encoding="utf-8"))
+    assert receipt["status"] == "fail" and receipt["failures"] == ["json: smoke check failed"]
+    assert receipt["packages"][1]["offline_functional_smoke_result"]["status"] == "pass"
