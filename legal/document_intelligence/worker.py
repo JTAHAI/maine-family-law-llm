@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -62,6 +63,25 @@ def _text_spans(text: str, provenance: list) -> list[tuple[int, int, dict]]:
     if text[cursor:].strip():
         raise ValueError("incomplete_docling_provenance")
     return spans
+
+
+def _frozen_docling(path: Path) -> dict[str, Any]:
+    # Windowed bootloaders have no console. Libraries used for model loading
+    # still expect functional progress streams. Never log the document there.
+    with contextlib.ExitStack() as stack:
+        for stream, redirect in ((sys.stderr, contextlib.redirect_stderr),
+                                 (sys.stdout, contextlib.redirect_stdout)):
+            if stream is None:
+                sink = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+                stack.enter_context(redirect(sink))
+        try:
+            # Resolve the native runtime once, before any optional plugin can
+            # swallow an initialization failure and start a second import.
+            __import__("torch")
+        except Exception as exc:
+            return {"status": "unavailable", "adapter": "docling", "review_required": True,
+                    "error": f"torch_initialization:{type(exc).__name__}: {exc}"[:500]}
+        return _docling(path)
 
 
 def _docling(path: Path) -> dict[str, Any]:
@@ -201,7 +221,10 @@ def main(argv: list[str] | None = None) -> int:
     path = path.resolve(strict=True)
     if path.stat().st_size > MAX_INPUT_BYTES:
         return _write({"status": "blocked", "error": "input_size_limit"}, args.output)
-    return _write(_docling(path) if args.adapter == "docling" else _presidio(path), args.output)
+    if args.adapter == "docling":
+        worker = _frozen_docling if getattr(sys, "frozen", False) else _docling
+        return _write(worker(path), args.output)
+    return _write(_presidio(path), args.output)
 
 
 if __name__ == "__main__":

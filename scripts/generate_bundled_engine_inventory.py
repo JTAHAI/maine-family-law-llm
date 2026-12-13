@@ -60,7 +60,8 @@ ENGINE_DEFINITIONS: tuple[EngineDefinition, ...] = (
         module_name="docling",
         smoke_group="docling",
         required_paths=("store/docling/models", "_internal/latex2mathml/unimathsymbols.txt",
-                        "_internal/rapidocr/config.yaml", "_internal/rapidocr/default_models.yaml"),
+                        "_internal/rapidocr/config.yaml", "_internal/rapidocr/default_models.yaml",
+                        "_internal/torchvision/_C.pyd", "_internal/torchvision/image.pyd"),
         path_markers=("docling", "latex2mathml", "rapidocr", "onnxruntime"),
     ),
     EngineDefinition(

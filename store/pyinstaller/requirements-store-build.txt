@@ -30,6 +30,11 @@ docling-parse==7.29.1
 docling-ibm-models==4.0.5
 rapidocr==3.9.2
 onnxruntime==1.32.0
+# Freeze the tested CPU document stack together. A transitive torch upgrade
+# changed frozen import behavior even for documents without equations.
+torch==2.13.0
+torchvision==0.28.0
+transformers==5.14.1
 presidio-analyzer>=2.2.363,<3
 ocrmypdf>=17.8.1,<18
 spacy>=3.8.0,<4

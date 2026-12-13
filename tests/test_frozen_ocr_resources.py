@@ -30,6 +30,35 @@ def test_frozen_docling_requires_its_symbol_table(tmp_path):
         inventory._ensure_required_paths(tmp_path, docling.required_paths)
 
 
+def test_windowless_docling_initializes_torch_once_before_conversion(tmp_path, monkeypatch):
+    from legal.document_intelligence import worker
+
+    seen = []
+    monkeypatch.setattr(worker, "__import__", seen.append, raising=False)
+
+    def convert(path):
+        assert sys.stderr.writable() and sys.stdout.writable()
+        assert seen == ["torch"]
+        return {"status": "pass"}
+
+    monkeypatch.setattr(worker, "_docling", convert)
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    assert worker._frozen_docling(tmp_path)["status"] == "pass"
+    assert sys.stdout is None and sys.stderr is None
+
+    def fail(name):
+        seen.append(name)
+        raise ImportError("missing runtime component")
+
+    monkeypatch.setattr(worker, "__import__", fail)
+    result = worker._frozen_docling(tmp_path)
+    assert result["status"] == "unavailable" and result["review_required"]
+    assert "torch_initialization:ImportError" in result["error"]
+    assert seen == ["torch", "torch"]
+    assert sys.stdout is None and sys.stderr is None
+
+
 def test_full_spec_collects_ocr_resources_and_license_notices():
     tree = ast.parse((ROOT / "store/pyinstaller/maine_family_law_llm.spec").read_text())
     collection_loops = [node for node in ast.walk(tree) if isinstance(node, ast.For)

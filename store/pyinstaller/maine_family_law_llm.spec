@@ -231,7 +231,8 @@ if FULL_DOCUMENT_INTELLIGENCE:
     # Docling Core imports the math symbol table even for plain text documents.
     for package_name in ("presidio_analyzer", "tldextract", "docling", "docling_core", "latex2mathml", "docling_ibm_models", "rapidocr", "docling_parse", "ocrmypdf"):
         datas += collect_data_files(package_name)
-    datas += copy_metadata("latex2mathml")
+    for distribution in ("latex2mathml", "torch", "torchvision", "transformers"):
+        datas += copy_metadata(distribution)
 # ``docx`` is the import package; the installed distribution whose metadata
 # must accompany the frozen runtime is named ``python-docx``.
 for package_name in ("fastapi", "uvicorn", "httpx", "python-multipart", "pypdf", "pypdfium2", "cryptography", "python-docx", "docx-editor", "tzdata"):
@@ -266,7 +267,19 @@ hiddenimports += [
     "legal.release.ga_release",
 ]
 if FULL_DOCUMENT_INTELLIGENCE:
-    hiddenimports.extend(["en_core_web_lg", "onnxruntime"])
+    # Transformers dispatches these classes from the offline Heron layout
+    # config by name. No need to collect every unrelated model family.
+    hiddenimports.extend([
+        "en_core_web_lg", "onnxruntime", "torch", "torchvision",
+        "transformers.models.rt_detr.configuration_rt_detr",
+        "transformers.models.rt_detr.configuration_rt_detr_resnet",
+        "transformers.models.rt_detr.image_processing_rt_detr",
+        "transformers.models.rt_detr.image_processing_pil_rt_detr",
+        "transformers.models.rt_detr.modeling_rt_detr",
+        "transformers.models.rt_detr.modeling_rt_detr_resnet",
+        "transformers.models.rt_detr_v2.configuration_rt_detr_v2",
+        "transformers.models.rt_detr_v2.modeling_rt_detr_v2",
+    ])
 # The canonical ``src/maine_family_law_llm`` tree is deliberately bundled as
 # source data above. The repository-root package is only a runtime shim that
 # points at that tree; asking PyInstaller to collect submodules from the shim
@@ -300,10 +313,20 @@ if not FULL_DOCUMENT_INTELLIGENCE:
         "ocrmypdf",
     ]
 
+# torchvision opens its Windows operators by filename. The default hook
+# assumes importable modules, but these two libraries are loaded dynamically.
+vision_binaries = []
+if FULL_DOCUMENT_INTELLIGENCE:
+    vision = Path(importlib.util.find_spec("torchvision").origin).parent
+    for library in ("_C.pyd", "image.pyd"):
+        if not (vision / library).is_file():
+            raise ValueError("Missing torchvision runtime: " + library)
+        vision_binaries.append((str(vision / library), "torchvision"))
+
 a = Analysis(
     [str(ROOT / "app" / "store_entrypoint.py")],
     pathex=[str(ROOT / "src"), str(ROOT)],
-    binaries=[],
+    binaries=vision_binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
