@@ -64,6 +64,23 @@ function Get-Sha256Hex([string]$Path) {
   }
 }
 
+function Assert-FrozenEngineIdentity([string]$Exe, [string]$Digest, [object[]]$Packages, [string]$Tier) {
+  if ($Digest -cnotmatch '^[a-f0-9]{64}$' -or (Get-Sha256Hex $Exe) -cne $Digest) {
+    throw "The staged executable does not match the frozen smoke candidate."
+  }
+  if ($Tier -eq "full") {
+    foreach ($name in @("docling", "presidio-analyzer")) {
+      $rows = @($Packages | Where-Object { $_.package_name -ceq $name })
+      if ($rows.Count -ne 1) { throw "Expected exactly one frozen worker record for $name." }
+      $probe = $rows[0].offline_functional_smoke_result
+      if ($probe.status -cne "pass" -or $probe.execution_level -cne "frozen_document_worker" -or
+          $probe.runtime_sha256 -cne $Digest) {
+        throw "The $name worker did not qualify this exact executable."
+      }
+    }
+  }
+}
+
 function New-EphemeralCertificatePassword {
   $bytes = New-Object byte[] 32
   $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
@@ -218,6 +235,7 @@ if (-not $ReuseFrozenRuntimeSha256) {
 }
 if (-not (Test-Path -LiteralPath $storeBuildPython)) { throw "Provisioned Store interpreter missing." }
 $storePython = $storeBuildPython
+$frozenDigest = Get-Sha256Hex (Join-Path $runtimeRoot "MaineFamilyLawLLM.exe")
 & $storePython -B $hygiene snapshot --root $runtimeRoot --output $tracePath --checkpoint after_pyinstaller --command "PyInstaller frozen runtime build" --parent-command "build-store-runtime.ps1"
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RepoRoot "scripts\test-store-runtime.ps1") -RepoRoot $RepoRoot -RuntimeRoot $runtimeRoot -EvidenceRoot $evidenceRoot -BuildPython $storePython
 if ($LASTEXITCODE -ne 0) { throw "Frozen runtime qualification failed; no MSIX may be sealed." }
@@ -266,6 +284,7 @@ if ($LASTEXITCODE -ne 0) { throw "makepri failed while generating resources.pri"
 & $storePython -B $hygiene snapshot --root $packageRoot --output $tracePath --checkpoint before_private_data_audit --command "makepri resource generation" --parent-command "build-msix.ps1"
 & $storePython -B $hygiene seal --root $packageRoot --output $sealPath --cleanup-evidence $runtimeCleanup --cleanup-evidence $stageCleanup
 if ($LASTEXITCODE -ne 0) { throw "MSIX payload could not be sealed." }
+Assert-FrozenEngineIdentity (Join-Path $packageRoot "MaineFamilyLawLLM.exe") $frozenDigest $inventory.packages $FeatureTier
 & $storePython -B (Join-Path $RepoRoot "scripts\audit_store_package.py") --stage-root $packageRoot --manifest-output (Join-Path $evidenceRoot "package-file-manifest.json") --audit-output (Join-Path $evidenceRoot "private-data-audit.json") --forbidden-path $RepoRoot --forbidden-path $storeBuildPython --forbidden-path ([Environment]::GetFolderPath("UserProfile")) --forbidden-path $env:TEMP --forbidden-path $stageRoot
 if ($LASTEXITCODE -ne 0) { throw "Store package audit failed." }
 & $storePython -B $hygiene verify --root $packageRoot --seal $sealPath --output $sealAudit

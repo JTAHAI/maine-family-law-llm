@@ -502,11 +502,21 @@ def build_inventory(runtime_root: Path, *, feature_tier: str | None = None) -> l
         _ensure_required_paths(runtime_root, definition.required_paths)
         runtime_files = _collect_runtime_files(runtime_root, definition.path_markers)
         runtime_import_ok, import_cost_ms, import_detail = _measure_import(definition.module_name)
+        frozen_worker = definition.smoke_group in {"presidio_stack", "docling"}
         if definition.smoke_group not in smoke_results:
             smoke_handler = SMOKE_HANDLERS[definition.smoke_group]
             started = time.perf_counter()
             try:
+                if frozen_worker:
+                    executable = runtime_root / "MaineFamilyLawLLM.exe"
+                    if executable.is_symlink() or not executable.is_file():
+                        raise RuntimeError("Missing or linked frozen document worker.")
+                    runtime_digest = sha256_file(executable)
                 result = smoke_handler(runtime_root)
+                if frozen_worker:
+                    if executable.is_symlink() or sha256_file(executable) != runtime_digest:
+                        raise RuntimeError("Frozen document worker changed during qualification.")
+                    result["runtime_sha256"] = runtime_digest
             except (RuntimeError, OSError, ValueError, subprocess.SubprocessError, ImportError) as exc:
                 # A worker result never overrides a failed process exit. Retain
                 # every independent failure in this build, with no retry or
@@ -540,7 +550,10 @@ def build_inventory(runtime_root: Path, *, feature_tier: str | None = None) -> l
                 },
                 "offline_functional_smoke_result": {
                     **smoke,
-                    "execution_level": "build_python_environment_with_staged_assets_not_frozen_executable",
+                    "execution_level": (
+                        "frozen_document_worker" if frozen_worker
+                        else "build_python_environment_with_staged_assets_not_frozen_executable"
+                    ),
                     "frozen_inference_certified": False,
                 },
                 "startup_cost_ms": import_cost_ms,

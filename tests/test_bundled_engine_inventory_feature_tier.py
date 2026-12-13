@@ -81,6 +81,41 @@ def test_frozen_worker_cannot_return_success_after_failed_exit(monkeypatch, tmp_
         module._run_frozen_document_worker(tmp_path, "docling", tmp_path / "input.pdf", timeout=5)
 
 
+def test_inventory_binds_only_frozen_worker_smokes_to_unchanged_executable(monkeypatch, tmp_path):
+    m = _module()
+    exe = tmp_path / "MaineFamilyLawLLM.exe"
+    exe.write_bytes(b"fictional candidate")
+    digest = m.sha256_file(exe)
+    monkeypatch.setattr(m, "ENGINE_DEFINITIONS", (
+        m.EngineDefinition("json", "json", "presidio_stack"),
+        m.EngineDefinition("pathlib", "pathlib", "docling"),
+        m.EngineDefinition("sys", "sys", "sqlite_vec"),
+    ))
+    monkeypatch.setattr(m, "_native_whisper_inventory", lambda root: {})
+
+    def ok(root):
+        return {"status": "pass"}
+
+    monkeypatch.setattr(m, "SMOKE_HANDLERS", dict.fromkeys(("presidio_stack", "docling", "sqlite_vec"), ok))
+    rows = m.build_inventory(tmp_path, feature_tier="full")
+    for row in rows[:2]:
+        assert row["runtime_import_check"]["execution_level"] == "build_python_environment_not_frozen_executable"
+        smoke = row["offline_functional_smoke_result"]
+        assert smoke["execution_level"] == "frozen_document_worker"
+        assert smoke["runtime_sha256"] == digest
+        assert smoke["frozen_inference_certified"] is False
+    other = rows[2]["offline_functional_smoke_result"]
+    assert "runtime_sha256" not in other and "build_python" in other["execution_level"]
+
+    def changed(root):
+        exe.write_bytes(b"different candidate")
+        return {"status": "pass"}
+
+    monkeypatch.setitem(m.SMOKE_HANDLERS, "docling", changed)
+    result = m.build_inventory(tmp_path, feature_tier="full")[1]["offline_functional_smoke_result"]
+    assert result["status"] == "fail" and "runtime_sha256" not in result
+
+
 def test_failed_worker_blocks_release_without_losing_other_engine_results(tmp_path, monkeypatch):
     import json
 
