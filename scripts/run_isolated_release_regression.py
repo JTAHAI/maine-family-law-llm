@@ -274,7 +274,7 @@ def main() -> int:
         collection_dir = Path(collection_temp)
         collection_env = fixture_environment(env, collection_dir)
         collection_command = [
-            sys.executable, "-m", "pytest", "-o", "addopts=", "--collect-only", "-q",
+            sys.executable, "-m", "pytest", "-o", "addopts=", "--collect-only", "-q", "-rs", "--color=no",
             "-o", f"cache_dir={collection_dir / 'pytest-cache'}",
             f"--basetemp={collection_dir / 'pytest-tmp'}",
         ]
@@ -282,9 +282,13 @@ def main() -> int:
             collection_command, collection_log, args.collection_timeout, collection_env,
             cwd=source_root,
         )
+    lines = collection_log.read_text(encoding="utf-8", errors="replace").splitlines()
+    # A missing import can skip a whole module before a single test ID exists.
+    # Such a gap is not an ordinary test-level skip and must block coverage.
+    collection_skips = [line.strip() for line in lines if line.lstrip().startswith("SKIPPED ")]
     nodeids = [
         line.strip()
-        for line in collection_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines
         if line.startswith(("tests/", "tests\\")) and "::" in line
     ]
     report = {
@@ -297,6 +301,7 @@ def main() -> int:
         ).strip(),
         "collection_command": collection_command,
         "collection_exit": collected["exit_code"],
+        "collection_skips": collection_skips,
         "collection_timed_out": collected["timed_out"],
         "collection_seconds": collected["seconds"],
         "collected": len(nodeids),
@@ -309,7 +314,8 @@ def main() -> int:
         "legal_or_installed_app_certification": False,
     }
     report_path = output / "summary.json"
-    if collected["timed_out"] or collected["exit_code"] or not nodeids or len(nodeids) != len(set(nodeids)):
+    if (collected["timed_out"] or collected["exit_code"] or collection_skips
+            or not nodeids or len(nodeids) != len(set(nodeids))):
         report["status"] = "collection_timed_out" if collected["timed_out"] else "collection_failed"
         report["temporary_fixture_root_removed"] = not Path(collection_temp).exists()
         write_report(report_path, report)

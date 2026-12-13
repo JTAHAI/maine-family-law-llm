@@ -128,6 +128,28 @@ def test_timeout_cleanup_failure_is_not_reported_as_clean(monkeypatch):
         runner.stop_owned_test_process(process, {})
 
 
+def test_collection_skip_is_not_a_clean_release_run(tmp_path, monkeypatch):
+    import json
+    from scripts import run_isolated_release_regression as runner
+
+    output = tmp_path / "dist" / "report"
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner.sys, "argv", ["runner", "--output", str(output)])
+    monkeypatch.setattr(runner.subprocess, "check_output", lambda *args, **kwargs: "abc\n")
+    reason = "SKIPPED [1] tests/test_video.py:15: could not import 'cv2'"
+
+    def collect(command, log, seconds, env, *, cwd):
+        assert "--collect-only" in command and "-rs" in command and "--color=no" in command
+        log.write_text(f"tests/test_ok.py::test_ok\n{reason}\n", encoding="utf-8")
+        return {"exit_code": 0, "timed_out": False, "seconds": 1}
+
+    monkeypatch.setattr(runner, "run_command", collect)
+    assert runner.main() == 1
+    result = json.loads((output / "summary.json").read_text(encoding="utf-8"))
+    assert result["status"] == "collection_failed" and result["batches"] == []
+    assert result["collection_skips"] == [reason]
+
+
 def test_collection_timeout_retains_partial_log_and_failure_report(tmp_path, monkeypatch):
     import json
     from types import SimpleNamespace
