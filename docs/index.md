@@ -16,7 +16,7 @@ permalink: /
     </div>
     <div class="edition-feature">
       <div class="edition-mark"><img src="{{ '/assets/brand/focaf-mark.png' | relative_url }}" width="512" height="512" alt="For Our Children &amp; Families project mark"></div>
-      <div class="edition-feature__copy"><p>New in 9.0.1</p><h2>Guided local AI setup</h2><p>Version 9.0.1 adds optional 4B and 8B model setup inside chat. The app checks your hardware and disk space, asks before downloading missing components, and runs a fictional review before offering the model in chat.</p></div>
+      <div class="edition-feature__copy"><p>v10.0.0 candidate · Preview</p><h2>The Empowerment Edition</h2><p>Start with an editable question, inspect the record behind an answer, and follow a draft through review. This is a preview of a candidate, not an announcement of Microsoft Store availability.</p><p><a class="text-action" href="{{ '/v10-workflows/' | relative_url }}">See the workflow guide and screenshots <span aria-hidden="true">→</span></a></p></div>
     </div>
   </div>
 </section>
@@ -32,7 +32,7 @@ permalink: /
 </section>
 <section class="section section--wash">
   <div class="shell cta-band">
-    <div><h2>Check what’s available.</h2><p>See what changed in source 9.0.1, which package was tested, and where to check the Store listing.</p></div>
+    <div><h2>Check what’s available.</h2><p>Check the tested release and the current Microsoft Store listing. The v10 workflow preview is separate from the version available in the Store.</p></div>
     <a class="button button--primary" href="{{ '/release-status/' | relative_url }}">View release status</a>
   </div>
 </section>
