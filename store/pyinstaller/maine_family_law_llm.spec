@@ -157,6 +157,30 @@ def collect_runtime_submodules(package_name: str) -> list[str]:
     return sorted(modules)
 
 
+def torch_runtime_modules(root: Path) -> tuple[list[str], list[str]]:
+    """Torch 2.13 imports these helpers in _refs, checkpoint and distributed.
+
+    The upstream PyInstaller hook collects every torch submodule. Excluding
+    the parent breaks import torch; allowing the entire tree brings in
+    training test suites. Select the actual runtime leaves without importing.
+    """
+    prefix = "torch.testing._internal"
+    required = ("common_dtype", "logging_tensor", "composite_compliance",
+                "distributed/fake_pg", "distributed/__init__", "__init__")
+    keep = set()
+    for relative in required:
+        if not (root / (relative + ".py")).is_file():
+            raise ValueError("Missing Torch runtime helper: " + relative)
+        keep.add((prefix + "." + relative.replace("/", ".")).removesuffix(".__init__"))
+    excluded = set()
+    for source in root.rglob("*.py"):
+        module = ".".join((prefix, *source.relative_to(root).with_suffix("").parts))
+        module = module.removesuffix(".__init__")
+        if module not in keep:
+            excluded.add(module)
+    return sorted(keep), sorted(excluded)
+
+
 def include_runtime_data(source: str, destination: str) -> bool:
     """Keep test and cache trees out of the sealed application payload.
 
@@ -296,9 +320,14 @@ hiddenimports = sorted(set(hiddenimports))
 excluded_packages = [
     "pytest", "tests", "tkinter.test", "unittest.test",
     "spacy.tests", "thinc.tests", "thinc.extra.tests",
-    "torch.fx.passes.tests", "torch.testing._internal",
+    "torch.fx.passes.tests",
 ]
-if not FULL_DOCUMENT_INTELLIGENCE:
+if FULL_DOCUMENT_INTELLIGENCE:
+    torch_root = Path(importlib.util.find_spec("torch").origin).parent
+    runtime_helpers, internal_tests = torch_runtime_modules(torch_root / "testing" / "_internal")
+    hiddenimports.extend(runtime_helpers)
+    excluded_packages.extend(internal_tests)
+else:
     excluded_packages += [
         "torch",
         "torchvision",

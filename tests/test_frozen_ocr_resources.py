@@ -30,6 +30,32 @@ def test_frozen_docling_requires_its_symbol_table(tmp_path):
         inventory._ensure_required_paths(tmp_path, docling.required_paths)
 
 
+def test_full_docling_pack_keeps_torch_runtime_helpers_not_internal_test_suites(tmp_path):
+    source = (ROOT / "store/pyinstaller/maine_family_law_llm.spec").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "torch_runtime_modules"]
+    assert len(functions) == 1
+    scope = {"Path": Path}
+    exec(compile(ast.Module(functions, type_ignores=[]), "<torch runtime selection>", "exec"), scope)
+    allowed = ("__init__", "common_dtype", "logging_tensor", "composite_compliance",
+               "distributed/__init__", "distributed/fake_pg")
+    for rel in (*allowed, "optests/__init__", "optests/generate_tests", "common_utils",
+                "distributed/test_runner", "new_test_module"):
+        path = tmp_path / (rel + ".py")
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("raise AssertionError('do not import the training stack')", encoding="utf-8")
+    keep, exclude = scope["torch_runtime_modules"](tmp_path)
+    prefix = "torch.testing._internal"
+    assert set(keep) == {(prefix + "." + name.replace("/", ".")).removesuffix(".__init__") for name in allowed}
+    assert not any(v == blocked or v.startswith(blocked + ".") for v in keep for blocked in exclude)
+    for suffix in ("optests", "common_utils", "distributed.test_runner", "new_test_module"):
+        assert prefix + "." + suffix in exclude
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match="common_dtype"):
+        scope["torch_runtime_modules"](empty)
+
+
 def test_windowless_docling_initializes_torch_once_before_conversion(tmp_path, monkeypatch):
     from legal.document_intelligence import worker
 
