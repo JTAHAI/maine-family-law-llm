@@ -238,10 +238,10 @@ def test_pass_38_source_zip_audit_allows_only_bundled_public_focaf_pdfs(tmp_path
 def test_v380_version_and_store_revision_are_aligned() -> None:
     from maine_family_law_llm.version import BUILD_NUMBER, PACKAGE_VERSION, UI_PASS_MARKER, VERSION
 
-    assert VERSION == "9.0.3"
-    assert PACKAGE_VERSION == "9.0.3.0"
-    assert BUILD_NUMBER == 59
-    assert UI_PASS_MARKER == "v9.0.3-ga"
+    assert VERSION == "10.0.0"
+    assert PACKAGE_VERSION == "10.0.0.0"
+    assert BUILD_NUMBER == 60
+    assert UI_PASS_MARKER == "v10.0.0-ga"
     assert json.loads((ROOT / "store/msix/identity.example.json").read_text(encoding="utf-8"))["package_version"] == PACKAGE_VERSION
     local_identity = ROOT / "store/msix/identity.local.json"
     if local_identity.exists():

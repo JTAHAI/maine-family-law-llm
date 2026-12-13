@@ -1,3 +1,9 @@
+Maine Family Law LLM v10.0.0
+
+Product 10.0.0; Store package 10.0.0.0; build 60.
+Full offline document processing candidate. Preserves the Store identity, original
+records, review requirements and separate admission for optional local models.
+
 Maine Family Law LLM v9.0.3
 
 Product 9.0.3; Store package 9.0.3.0; build 59.

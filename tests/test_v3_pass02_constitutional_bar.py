@@ -21,11 +21,11 @@ def test_pass02_version_and_msix_build_are_incremented() -> None:
         identity_path = ROOT / "store" / "msix" / "identity.example.json"
     identity = json.loads(identity_path.read_text(encoding="utf-8"))
 
-    assert VERSION == "9.0.3"
-    assert BUILD_NUMBER == 59
-    assert PACKAGE_VERSION == "9.0.3.0"
-    assert identity["package_version"] == "9.0.3.0"
-    assert UI_PASS_MARKER == "v9.0.3-ga"
+    assert VERSION == "10.0.0"
+    assert BUILD_NUMBER == 60
+    assert PACKAGE_VERSION == "10.0.0.0"
+    assert identity["package_version"] == "10.0.0.0"
+    assert UI_PASS_MARKER == "v10.0.0-ga"
     assert UI_VERSION.endswith(f"-b{BUILD_NUMBER}")
 
 

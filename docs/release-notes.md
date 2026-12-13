@@ -1,3 +1,10 @@
+## v10.0.0 — Offline document review (release candidate)
+
+- Review timeline corrections, trace claims to records, and track missing attachments.
+- Resume forms and compare tracked Word edits without replacing the original.
+- Inspect OCR and privacy results before using a working copy. Human review remains required.
+- Local reasoning models remain optional. No legal model weights are bundled.
+
 ## v9.0.3 — Microsoft Store packaging update
 
 - Advances the app and package version while retaining the Windows package identity and publisher.

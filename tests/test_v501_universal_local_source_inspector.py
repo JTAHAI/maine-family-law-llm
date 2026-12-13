@@ -52,13 +52,13 @@ def _client(monkeypatch, case_root: Path, rows: list[dict]) -> TestClient:
 
 
 def test_v501_release_identity() -> None:
-    assert VERSION == "9.0.3"
-    assert PACKAGE_VERSION == "9.0.3.0"
-    assert BUILD_NUMBER == 59
-    assert UI_PASS_MARKER == "v9.0.3-ga"
-    assert UI_VERSION == "9.0.3-ga-b59"
+    assert VERSION == "10.0.0"
+    assert PACKAGE_VERSION == "10.0.0.0"
+    assert BUILD_NUMBER == 60
+    assert UI_PASS_MARKER == "v10.0.0-ga"
+    assert UI_VERSION == "10.0.0-ga-b60"
     identity = json.loads((Path(__file__).parents[1] / "store/msix/identity.example.json").read_text())
-    assert identity["package_version"] == "9.0.3.0"
+    assert identity["package_version"] == "10.0.0.0"
 
 
 def test_v501_ui_contains_universal_inspector_and_responsive_controls() -> None:

@@ -12,10 +12,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_v500_release_identity_and_store_version_are_aligned() -> None:
-    assert VERSION == "9.0.3"
-    assert PACKAGE_VERSION == "9.0.3.0"
-    assert BUILD_NUMBER == 59
-    assert UI_PASS_MARKER == "v9.0.3-ga"
+    assert VERSION == "10.0.0"
+    assert PACKAGE_VERSION == "10.0.0.0"
+    assert BUILD_NUMBER == 60
+    assert UI_PASS_MARKER == "v10.0.0-ga"
     assert UI_VERSION.endswith(f"-b{BUILD_NUMBER}")
     identity_path = ROOT / "store/msix/identity.local.json"
     if not identity_path.is_file():

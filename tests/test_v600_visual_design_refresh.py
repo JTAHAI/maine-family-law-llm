@@ -28,11 +28,11 @@ def _contrast(first: str, second: str) -> float:
 
 
 def test_v600_release_identity() -> None:
-    assert VERSION == "9.0.3"
-    assert PACKAGE_VERSION == "9.0.3.0"
-    assert BUILD_NUMBER == 59
-    assert UI_PASS_MARKER == "v9.0.3-ga"
-    assert UI_VERSION == "9.0.3-ga-b59"
+    assert VERSION == "10.0.0"
+    assert PACKAGE_VERSION == "10.0.0.0"
+    assert BUILD_NUMBER == 60
+    assert UI_PASS_MARKER == "v10.0.0-ga"
+    assert UI_VERSION == "10.0.0-ga-b60"
 
 
 def test_v600_ui_mirrors_match() -> None:
