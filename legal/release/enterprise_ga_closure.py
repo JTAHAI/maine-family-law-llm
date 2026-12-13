@@ -25,7 +25,9 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from legal.evals.external_eval_root import ExternalEvalRootError, resolve_external_eval_root
+from legal.evals.release_measurements import METRIC_TO_GOLD_DATASET
 from legal.ops.supply_chain import SupplyChainAuditor
+from legal.production.release_gates import DEFAULT_RELEASE_THRESHOLDS, ReleaseGateRunner
 from legal.security.durable_io import read_bounded_regular_file
 from legal.security.strict_json import StrictJSONError, strict_json_loads
 
@@ -64,7 +66,40 @@ REQUIRED_DECISION_EVIDENCE = (
     "package_provenance",
     "reproducibility",
     "incident_response",
+    "full_regression",
+    "frozen_runtime",
+    "installed_lifecycle",
+    "offline_network",
+    "authority_generation",
+    "retrieval_index",
+    "attorney_sandbox",
+    "wack",
 )
+
+# Compact, independently attested results. The verifier reads fixed names
+# only; evidence must not direct the operator to other files or services.
+DECISION_CHECKS = {
+    "full_regression": ("collection_reconciled", "junit_verified"),
+    "frozen_runtime": ("full_tier", "engine_checks", "workbench"),
+    "installed_lifecycle": ("registration", "clean_install", "six_workflows", "restart",
+                            "upgrade", "data_preserved", "reinstall", "offline_engines"),
+    "offline_network": ("os_process_tree", "all_transports", "zero_unapproved_requests"),
+    "security_assessment": ("dependency_audit", "private_data_audit", "matter_isolation", "filing_gate"),
+    "live_authority": ("official_sources", "coverage", "freshness"),
+    "authority_generation": ("source_lineage", "parse_complete"),
+    "retrieval_index": ("active_generation", "exact_spans", "rollback"),
+    "attorney_evaluation": ("reviewer_provenance", "independent_adjudication"),
+    "attorney_sandbox": ("verified_reviewers", "sandbox_completed"),
+    "controlled_pilot": ("real_matter_pilot", "consent_verified"),
+    "store_qualification": ("identity", "publisher", "signature", "manifest"),
+    "wack": ("installed_package", "required_tests"),
+    "rollback": ("backup_integrity", "restore_drill"),
+    "organization_signoffs": REQUIRED_SIGNOFF_LANES,
+    "package_provenance": ("payload_parity", "sbom", "notices"),
+    "reproducibility": ("independent_builds", "payload_match"),
+    "support": ("support_verified",),
+    "incident_response": ("response_exercised",),
+}
 TABLETOP_SCENARIOS = {
     "fictional_private_record_exposure": ("P0", "contain_local_access", "preserve_hash_only_evidence", "prepare_user_notice", "restore_verified_state", "postmortem_required"),
     "fictional_malicious_document": ("P1", "isolate_record", "preserve_parser_receipt", "prepare_user_notice", "recover_from_safe_original", "postmortem_required"),
@@ -575,7 +610,26 @@ class EnterpriseDecisionReport:
     review_required: bool = True
 
     def as_dict(self) -> dict[str, Any]:
+        proofs = set(self.byte_verified_evidence_categories) if (
+            self.candidate_identity_verified and self.attestation_verified
+        ) else set()
+        eligible = self.status == "eligible"
+        stages = {
+            "IMPLEMENTATION_COMPLETE": eligible,
+            "SOURCE_VERIFIED": "full_regression" in proofs,
+            "FROZEN_VERIFIED": {"frozen_runtime", "package_provenance"} <= proofs,
+            "INSTALLED_VERIFIED": {"installed_lifecycle", "package_provenance"} <= proofs,
+            "SECURITY_VERIFIED": {"security_assessment", "offline_network"} <= proofs,
+            "LEGAL_QUALITY_VERIFIED": {"live_authority", "authority_generation", "retrieval_index",
+                                       "attorney_evaluation", "attorney_sandbox"} <= proofs,
+            "EXTERNAL_APPROVALS_COMPLETE": self.release_authorization_verified and
+                {"organization_signoffs", "controlled_pilot"} <= proofs,
+            "GA_ELIGIBLE": eligible,
+            "GA_SHIPPED": False,
+        }
         return {
+            "verified_stages": stages,
+            "missing_verified_categories": sorted(set(REQUIRED_DECISION_EVIDENCE) - proofs),
             "schema_version": "enterprise_ga_decision_packet_v1", "status": self.status, "generated_at": self.generated_at,
             "store_ga_decision": self.store_ga_decision, "enterprise_ga_decision": self.enterprise_ga_decision,
             "required_evidence_categories": list(REQUIRED_DECISION_EVIDENCE), "evidence_categories_present": self.evidence_categories_present,
@@ -643,7 +697,7 @@ class EnterpriseDecisionPacket:
                 blockers.append("enterprise_ga_candidate_identity_mismatch")
             elif verified:
                 candidate_verified = True
-                bound_categories, file_blockers = _verify_decision_evidence_bytes(root, candidate, rows)
+                bound_categories, file_blockers = _verify_decision_evidence_bytes(root, candidate, rows, self.project_root)
                 blockers.extend(file_blockers)
                 if not blockers:
                     authorization_verified, authorization_blockers = _verify_release_authorization(
@@ -714,8 +768,80 @@ def _verify_release_authorization(
     return not blockers, blockers
 
 
+def _evaluation_complete(report: dict[str, Any], project_root: Path) -> bool:
+    """Use the shipped policy, never thresholds chosen by an evidence supplier."""
+    policy = _load_object(project_root / "configs" / "maine_gold_eval_pack_policy.json") or {}
+    floors = policy.get("required_gold_dataset_minimums")
+    datasets, metrics = report.get("datasets"), report.get("metrics")
+    if (not isinstance(floors, dict) or len(floors) < 12 or not isinstance(datasets, dict)
+            or not isinstance(metrics, dict)):
+        return False
+    for name, minimum in floors.items():
+        data = datasets.get(name)
+        if (not isinstance(data, dict) or type(data.get("reviewed_rows")) is not int
+                or data["reviewed_rows"] < minimum or data.get("independently_adjudicated") is not True
+                or not _HASH.fullmatch(str(data.get("sha256", "")))):
+            return False
+    for name, rule in DEFAULT_RELEASE_THRESHOLDS.items():
+        row = metrics.get(name)
+        if (not isinstance(row, dict) or row.get("basis") != "measured_external"
+                or type(row.get("sample_size")) is not int or type(row.get("value")) not in (int, float)
+                or not 0 <= row["value"] <= 1 or not _HASH.fullmatch(str(row.get("source_sha256", "")))
+                or not _HASH.fullmatch(str(row.get("execution_sha256", "")))
+                or (rule["requires_attorney_review"] and row.get("attorney_reviewed") is not True)):
+            return False
+        if name in METRIC_TO_GOLD_DATASET:
+            data = datasets.get(METRIC_TO_GOLD_DATASET[name])
+            if not data or row["source_sha256"] != data["sha256"] or row["sample_size"] > data["reviewed_rows"]:
+                return False
+    return ReleaseGateRunner().evaluate(metrics).release_allowed
+
+
+def _qualified_report(
+    folder: Path, category: str, envelope: dict, candidate: dict, project_root: Path,
+    shared_digests: dict[str, str],
+) -> bool:
+    report, digest = _load_hashed_object(folder / f"{category}.report.json")
+    if (not report or not digest or digest != envelope.get("report_sha256")
+            or report.get("category") != category or report.get("candidate") != candidate
+            or report.get("generated_at") != envelope["generated_at"]
+            or report.get("synthetic") is not False or report.get("status") != "pass"
+            or report.get("blockers") != []):
+        return False
+    checks = report.get("checks")
+    if not isinstance(checks, dict) or any(checks.get(k) is not True for k in DECISION_CHECKS[category]):
+        return False
+    for field_name, participants in (
+        ("runtime_sha256", {"package_provenance", "frozen_runtime", "installed_lifecycle",
+                            "security_assessment", "offline_network", "wack"}),
+        ("authority_build_sha256", {"live_authority", "authority_generation", "retrieval_index",
+                                    "attorney_evaluation", "attorney_sandbox"}),
+    ):
+        if category in participants:
+            value = report.get(field_name)
+            if not isinstance(value, str) or not _HASH.fullmatch(value):
+                return False
+            if shared_digests.setdefault(field_name, value) != value:
+                return False
+    if category == "full_regression":
+        if any(type(report.get(k)) is not int for k in (
+            "passed", "collected", "skipped", "failed_or_error", "timeouts", "retries", "deselections"
+        )):
+            return False
+        skips = report.get("skip_reasons")
+        return (
+            report["passed"] > 0 and report["collected"] == report["passed"] + report["skipped"]
+            and isinstance(skips, list) and len(skips) == report["skipped"]
+            and all(isinstance(reason, str) and reason.strip() for reason in skips)
+            and not any(report[k] for k in ("failed_or_error", "timeouts", "retries", "deselections"))
+        )
+    if category == "attorney_evaluation":
+        return _evaluation_complete(report, project_root)
+    return True
+
+
 def _verify_decision_evidence_bytes(
-    root: Path, candidate: dict[str, str], rows: list[Any]
+    root: Path, candidate: dict[str, str], rows: list[Any], project_root: Path
 ) -> tuple[list[str], list[str]]:
     """Check fixed, bounded evidence envelopes, not assertions of legal approval."""
     evidence_dir = root / "decision-evidence"
@@ -732,6 +858,7 @@ def _verify_decision_evidence_bytes(
             if row["category"] in by_category:
                 by_category[row["category"]].append(row)
     bound: list[str] = []
+    shared_digests: dict[str, str] = {}
     blockers: list[str] = []
     now = datetime.now(UTC)
     for category, entries in sorted(by_category.items()):
@@ -764,6 +891,9 @@ def _verify_decision_evidence_bytes(
                 raise ValueError
         except ValueError:
             blockers.append(f"enterprise_ga_evidence_date_invalid:{category}")
+            continue
+        if not _qualified_report(evidence_dir, category, envelope, candidate, project_root, shared_digests):
+            blockers.append(f"enterprise_ga_report_unverified:{category}")
             continue
         bound.append(category)
     return bound, blockers

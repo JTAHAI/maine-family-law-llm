@@ -14,7 +14,8 @@ from legal.release.enterprise_ga_closure import EnterpriseDecisionPacket
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--evidence-root", type=Path, required=True)
+    parser.add_argument("--evidence-root", type=Path,
+                        help="External signed evidence. Omit to report all unmet gates, never to approve.")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     result = EnterpriseDecisionPacket(project_root=root).assemble(evidence_root=args.evidence_root)

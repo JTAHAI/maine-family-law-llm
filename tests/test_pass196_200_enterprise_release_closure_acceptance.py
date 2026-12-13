@@ -152,6 +152,37 @@ def test_pass198_200_incident_signoffs_and_decision_remain_honest(tmp_path: Path
     assert decision["ga_eligible"] is decision["ga_shipped"] is False
 
 
+def _qualification_report(category, candidate, generated_at):
+    from legal.evals.release_measurements import METRIC_TO_GOLD_DATASET
+    from legal.production.release_gates import DEFAULT_RELEASE_THRESHOLDS
+    from legal.release.enterprise_ga_closure import DECISION_CHECKS
+
+    report = {
+        "category": category, "candidate": candidate, "status": "pass", "synthetic": False,
+        "generated_at": generated_at, "blockers": [],
+        "runtime_sha256": "2" * 64, "authority_build_sha256": "3" * 64,
+        "checks": {name: True for name in DECISION_CHECKS[category]},
+    }
+    if category == "full_regression":
+        report.update(passed=5, collected=6, skipped=1, skip_reasons=["alternate platform"],
+                      failed_or_error=0, timeouts=0, retries=0, deselections=0)
+    if category == "attorney_evaluation":
+        floors = json.loads((ROOT / "configs/maine_gold_eval_pack_policy.json").read_text())["required_gold_dataset_minimums"]
+        report["datasets"] = {
+            name: {"reviewed_rows": count, "independently_adjudicated": True,
+                   "sha256": hashlib.sha256(name.encode()).hexdigest()}
+            for name, count in floors.items()
+        }
+        report["metrics"] = {
+            name: {"value": rule["target"], "sample_size": rule["minimum_sample_size"],
+                   "source_sha256": hashlib.sha256(METRIC_TO_GOLD_DATASET.get(name, name).encode()).hexdigest(),
+                   "execution_sha256": "e" * 64, "attorney_reviewed": rule["requires_attorney_review"],
+                   "basis": "measured_external"}
+            for name, rule in DEFAULT_RELEASE_THRESHOLDS.items()
+        }
+    return report
+
+
 def test_candidate_bound_release_evidence_requires_actual_current_matching_bytes(tmp_path, monkeypatch):
     root = tmp_path / "external-release-evidence"
     candidate = {"git_sha": "a" * 40, "version": "9.0.1", "package_sha256": "b" * 64}
@@ -160,7 +191,7 @@ def test_candidate_bound_release_evidence_requires_actual_current_matching_bytes
     for field, value in candidate.items():
         monkeypatch.setenv(f"MFL_GA_CANDIDATE_{field.upper()}", value)
 
-    def seal(*, invalid=None):
+    def seal(*, invalid=None, change=None):
         rows = []
         for category in REQUIRED_DECISION_EVIDENCE:
             path = root / "decision-evidence" / f"{category}.json"
@@ -172,6 +203,12 @@ def test_candidate_bound_release_evidence_requires_actual_current_matching_bytes
             }
             if field and category == "live_authority":
                 document[field] = value
+            evidence = _qualification_report(category, candidate, document["generated_at"])
+            if change and category == change[0]:
+                change[1](evidence)
+            result_file = root / "decision-evidence" / f"{category}.report.json"
+            _write(result_file, evidence)
+            document["report_sha256"] = _sha(result_file)
             _write(path, document)
             rows.append({"category": category, "status": "pass", "external_attested": True, "sha256": _sha(path)})
         manifest = root / "enterprise_ga_evidence_manifest.json"
@@ -214,7 +251,35 @@ def test_candidate_bound_release_evidence_requires_actual_current_matching_bytes
     approved = service.assemble(evidence_root=root).as_dict()
     assert approved["status"] == "eligible"
     assert approved["ga_eligible"] and approved["release_authorization_verified"]
+    assert approved["verified_stages"]["LEGAL_QUALITY_VERIFIED"]
+    assert approved["verified_stages"]["GA_SHIPPED"] is False
     assert approved["ga_shipped"] is False
+    # An authentic envelope alone cannot replace the measured report.
+    original = root / "decision-evidence" / "full_regression.report.json"
+    _write(original, {"status": "pass"})
+    damaged = service.assemble(evidence_root=root).as_dict()
+    assert not damaged["ga_eligible"]
+    assert not damaged["verified_stages"]["SOURCE_VERIFIED"]
+    assert "enterprise_ga_report_unverified:full_regression" in damaged["blockers"]
+    for name, change in (
+        ("full_regression", lambda row: row.update(retries=1)),
+        ("wack", lambda row: row.update(runtime_sha256="f" * 64)),
+        ("retrieval_index", lambda row: row.update(authority_build_sha256="4" * 64)),
+        ("full_regression", lambda row: row.update(passed=3)),
+        ("offline_network", lambda row: row["checks"].update(all_transports=False)),
+        ("installed_lifecycle", lambda row: row["checks"].update(registration=False)),
+        ("attorney_evaluation", lambda row: row["metrics"]["citation_support"].update(value=0.94)),
+        ("attorney_evaluation", lambda row: row["metrics"]["citation_support"].update(sample_size=True)),
+        ("attorney_evaluation", lambda row: row["metrics"]["filing_gate_false_pass_rate"].update(value=0.01)),
+        ("attorney_evaluation", lambda row: row["datasets"]["maine_rule_52_gap_gold.jsonl"].update(reviewed_rows=99)),
+    ):
+        seal(change=(name, change))
+        authorize()
+        refused = service.assemble(evidence_root=root).as_dict()
+        assert not refused["ga_eligible"]
+        assert f"enterprise_ga_report_unverified:{name}" in refused["blockers"]
+    seal()
+    authorize()
     monkeypatch.setenv("MFL_ENTERPRISE_GA_RELEASE_AUTHORITY_TRUST_SHA256", "0" * 64)
     assert not service.assemble(evidence_root=root).as_dict()["ga_eligible"]
     authorize()
@@ -230,6 +295,14 @@ def test_candidate_bound_release_evidence_requires_actual_current_matching_bytes
     mismatched = service.assemble(evidence_root=root)
     assert "enterprise_ga_candidate_identity_mismatch" in mismatched.blockers
     assert not mismatched.candidate_identity_verified and not mismatched.byte_verified_evidence_categories
+
+
+def test_missing_external_root_lists_unverified_stages_and_categories():
+    decision = EnterpriseDecisionPacket(project_root=ROOT).assemble(evidence_root=None).as_dict()
+    assert not any(decision["verified_stages"].values())
+    assert set(REQUIRED_DECISION_EVIDENCE) == set(decision["missing_verified_categories"])
+    assert {"attorney_sandbox", "frozen_runtime", "installed_lifecycle", "wack", "retrieval_index",
+            "authority_generation", "offline_network", "full_regression"} <= set(REQUIRED_DECISION_EVIDENCE)
 
 
 def test_evidence_suppliers_cannot_supply_their_own_trust_anchor(tmp_path, monkeypatch):
